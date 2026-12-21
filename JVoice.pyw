@@ -18,7 +18,9 @@ import zipfile
 from xml.etree import ElementTree
 
 import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, messagebox
+
+import customtkinter as ctk
 
 APP_NAME = "JVoice"
 # giữ thư mục dữ liệu cũ để không mất giọng clone, từ điển, cài đặt
@@ -266,16 +268,48 @@ class Engine:
         return best[1], best[2]
 
 
-# ----------------------------------------------------------------- giao diện
+# ----------------------------------------------------------------- giao diện (Studio tối)
 MY_PREFIX = "★ "
+FONT = "Segoe UI" if sys.platform == "win32" else "Inter"
+C = {
+    "bg": "#0f1117", "side": "#151823", "card": "#171b27", "line": "#242a3b", "field": "#11141d",
+    "btn": "#242a3b", "btn_hover": "#2f3650", "nav_on": "#262b40", "text": "#e6e8ef", "soft": "#c9cfdd",
+    "muted": "#7d869c", "accent": "#8b5cf6", "accent_hover": "#7c3aed", "accent2": "#22d3ee",
+    "warn": "#f87171", "wave_off": "#2f3550",
+}
 
 
-class App(tk.Tk):
+def make_logo(size):
+    """Logo JVoice: ô vuông bo góc chuyển màu tím -> xanh, chữ J + sóng âm."""
+    from PIL import Image, ImageDraw
+    n = 128
+    grad = Image.new("RGB", (n, n))
+    a, b = (0x8b, 0x5c, 0xf6), (0x22, 0xd3, 0xee)
+    px = grad.load()
+    for y in range(n):
+        for x in range(n):
+            t = (x + y) / (2 * n - 2)
+            px[x, y] = tuple(int(a[k] + (b[k] - a[k]) * t) for k in range(3))
+    mask = Image.new("L", (n, n), 0)
+    ImageDraw.Draw(mask).rounded_rectangle((0, 0, n - 1, n - 1), radius=34, fill=255)
+    img = Image.new("RGBA", (n, n), (0, 0, 0, 0))
+    img.paste(grad, (0, 0), mask)
+    d = ImageDraw.Draw(img)
+    w = 12
+    d.line((72, 28, 72, 78), fill="white", width=w)
+    d.arc((36, 60, 72 + w // 2, 96), start=0, end=180, fill="white", width=w)
+    d.line((94, 50, 94, 80), fill="white", width=9)
+    d.line((110, 60, 110, 70), fill="white", width=9)
+    return img.resize((size, size), Image.LANCZOS)
+
+
+class App(ctk.CTk):
     def __init__(self):
-        super().__init__()
-        self.title(f"{APP_NAME} v{APP_VERSION}  (miễn phí, chạy offline)")
-        self.geometry("1150x740")
-        self.minsize(760, 460)
+        ctk.set_appearance_mode("dark")
+        super().__init__(fg_color=C["bg"])
+        self.title(f"{APP_NAME} v{APP_VERSION}  ·  giọng đọc tiếng Việt, miễn phí, chạy offline")
+        self.geometry("1180x760")
+        self.minsize(900, 600)
         self.cfg = load_config()
         if not self.cfg.get("tuned_hai_dang"):  # cài đặt đã thử nghiệm cho giọng Hải Đăng
             self.cfg.update({"tuned_hai_dang": 1, "temperature": 0.6})
@@ -283,41 +317,163 @@ class App(tk.Tk):
         self.engine = Engine()
         self.busy = False
         self.ready = False
-
-        style = ttk.Style(self)
-        try:
-            style.theme_use("vista" if sys.platform == "win32" else "clam")
-        except tk.TclError:
-            pass
-        style.configure("Big.TButton", font=("Segoe UI", 12, "bold"), padding=8)
-
-        # thanh trạng thái + tiến trình luôn nằm dưới cùng, không bị khuất khi thu nhỏ cửa sổ
-        bottom_bar = ttk.Frame(self)
-        bottom_bar.pack(side="bottom", fill="x", padx=8, pady=(0, 6))
-        self.progress = ttk.Progressbar(bottom_bar, mode="determinate")
-        self.progress.pack(fill="x")
-        self.status = tk.StringVar(value="Đang nạp model giọng nói (lần đầu sẽ tải về khoảng vài trăm MB, chờ chút)...")
-        ttk.Label(bottom_bar, textvariable=self.status, anchor="w").pack(fill="x", pady=(2, 0))
-        nb = ttk.Notebook(self)
-        nb.pack(fill="both", expand=True, padx=8, pady=8)
-        self.tab_tts = ttk.Frame(nb)
-        self.tab_clone = ttk.Frame(nb)
-        self.tab_fix = ttk.Frame(nb)
-        self.tab_dict = ttk.Frame(nb)
-        nb.add(self.tab_tts, text="  Chuyển văn bản thành giọng  ")
-        nb.add(self.tab_fix, text="  Sửa câu đọc lỗi  ")
-        nb.add(self.tab_clone, text="  Tạo giọng của tôi (clone)  ")
-        nb.add(self.tab_dict, text="  Từ điển cách đọc  ")
-        self.nb = nb
         self.job = None  # kết quả lần chuyển đổi gần nhất, để sửa từng câu
+        self.last_output = None
+        self._prog_max = 1
+        self._wave_peaks = None
+        self._wave_frac = 0.0
+
+        self._logo = None
+        try:
+            logo = make_logo(256)
+            self._logo = ctk.CTkImage(logo, size=(36, 36))
+            from PIL import ImageTk
+            self._icon = ImageTk.PhotoImage(logo.resize((64, 64)))
+            self.iconphoto(True, self._icon)  # biểu tượng JVoice trên thanh tác vụ
+        except Exception:  # noqa: BLE001
+            traceback.print_exc()
+
+        self.grid_columnconfigure(1, weight=1)
+        self.grid_rowconfigure(0, weight=1)
+        self._build_sidebar()
+        content = ctk.CTkFrame(self, fg_color="transparent")
+        content.grid(row=0, column=1, sticky="nsew", padx=20, pady=(18, 14))
+        content.grid_columnconfigure(0, weight=1)
+        content.grid_rowconfigure(0, weight=1)
+        self.pages = {}
+        for key in ("tts", "fix", "clone", "dict"):
+            f = ctk.CTkFrame(content, fg_color="transparent")
+            f.grid(row=0, column=0, sticky="nsew")
+            self.pages[key] = f
+        self._build_player(content)
         self._build_tts_tab()
         self._build_fix_tab()
         self._build_clone_tab()
         self._build_dict_tab()
+        self.show_page("tts")
 
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self._set_buttons(False)
         threading.Thread(target=self._load_engine, daemon=True).start()
+
+    # ---------- khung chung
+    def font(self, size=13, weight="normal"):
+        return ctk.CTkFont(family=FONT, size=size, weight=weight)
+
+    def card(self, parent, **kw):
+        return ctk.CTkFrame(parent, fg_color=C["card"], border_color=C["line"], border_width=1,
+                            corner_radius=12, **kw)
+
+    def heading(self, parent, text):
+        return ctk.CTkLabel(parent, text=text.upper(), text_color=C["muted"], font=self.font(11, "bold"))
+
+    def button(self, parent, text, command, primary=False, **kw):
+        if primary:
+            kw.setdefault("height", 46)
+            return ctk.CTkButton(parent, text=text, command=command, fg_color=C["accent"],
+                                 hover_color=C["accent_hover"], text_color="white", corner_radius=10,
+                                 font=self.font(15, "bold"), **kw)
+        kw.setdefault("height", 32)
+        return ctk.CTkButton(parent, text=text, command=command, fg_color=C["btn"], hover_color=C["btn_hover"],
+                             text_color=C["soft"], corner_radius=8, font=self.font(13), **kw)
+
+    def entry(self, parent, var, **kw):
+        return ctk.CTkEntry(parent, textvariable=var, fg_color=C["field"], border_color=C["line"],
+                            text_color=C["text"], font=self.font(13), **kw)
+
+    def check(self, parent, text, var):
+        return ctk.CTkCheckBox(parent, text=text, variable=var, onvalue=True, offvalue=False, font=self.font(13),
+                               text_color=C["soft"], fg_color=C["accent"], hover_color=C["accent_hover"],
+                               border_color=C["muted"], checkbox_width=18, checkbox_height=18, corner_radius=5)
+
+    def listbox(self, parent, **kw):
+        return tk.Listbox(parent, bg=C["field"], fg=C["soft"], selectbackground="#3b3270",
+                          selectforeground="white", highlightthickness=0, bd=0, relief="flat",
+                          activestyle="none", font=(FONT, 11), **kw)
+
+    def _build_sidebar(self):
+        side = ctk.CTkFrame(self, fg_color=C["side"], corner_radius=0, width=220)
+        side.grid(row=0, column=0, sticky="ns")
+        side.grid_propagate(False)
+        side.pack_propagate(False)
+        ctk.CTkFrame(side, fg_color=C["line"], width=1, corner_radius=0).pack(side="right", fill="y")
+        ctk.CTkLabel(side, text="  JVoice", image=self._logo, compound="left", font=self.font(22, "bold"),
+                     text_color="white").pack(anchor="w", padx=18, pady=(20, 26))
+        self.nav = {}
+        for key, label in (("tts", "🎙   Chuyển thành giọng"), ("fix", "🛠   Sửa câu đọc lỗi"),
+                           ("clone", "🧬   Giọng của tôi"), ("dict", "📖   Từ điển cách đọc")):
+            b = ctk.CTkButton(side, text=label, anchor="w", height=40, corner_radius=8, fg_color="transparent",
+                              hover_color=C["nav_on"], text_color=C["muted"], font=self.font(13, "bold"),
+                              command=lambda k=key: self.show_page(k))
+            b.pack(fill="x", padx=12, pady=2)
+            self.nav[key] = b
+        ctk.CTkLabel(side, text=f"Phiên bản {APP_VERSION}\nChạy offline · Miễn phí\nEngine: VieNeu-TTS", justify="left",
+                     text_color="#5c6479", font=self.font(11)).pack(side="bottom", anchor="w", padx=20, pady=16)
+
+    def show_page(self, key):
+        self.pages[key].tkraise()
+        for k, b in self.nav.items():
+            on = k == key
+            b.configure(fg_color=C["nav_on"] if on else "transparent", text_color="white" if on else C["muted"])
+
+    def _build_player(self, parent):
+        bar = self.card(parent)
+        bar.grid(row=1, column=0, sticky="ew", pady=(14, 0))
+        bar.grid_columnconfigure(1, weight=1)
+        self.play_btn = ctk.CTkButton(bar, text="▶", width=40, height=40, corner_radius=20, fg_color=C["accent"],
+                                      hover_color=C["accent_hover"], font=self.font(16), command=self.play_last)
+        self.play_btn.grid(row=0, column=0, rowspan=2, padx=(14, 12), pady=12)
+        self.wave = tk.Canvas(bar, height=40, bg=C["card"], highlightthickness=0, bd=0)
+        self.wave.grid(row=0, column=1, sticky="ew", pady=(12, 0))
+        self.wave.bind("<Configure>", lambda _e: self._draw_wave())
+        self.status = tk.StringVar(value="Đang nạp model giọng nói (lần đầu sẽ tải về khoảng vài trăm MB, chờ chút)...")
+        ctk.CTkLabel(bar, textvariable=self.status, anchor="w", text_color=C["muted"], font=self.font(12)
+                     ).grid(row=1, column=1, sticky="ew", pady=(2, 10))
+        self.open_btn = self.button(bar, "📂  Mở thư mục", self.open_output, width=130)
+        self.open_btn.grid(row=0, column=2, rowspan=2, padx=14)
+
+    def _set_prog(self, value):
+        self._wave_frac = max(0.0, min(1.0, value / max(1, self._prog_max)))
+        self._draw_wave()
+
+    def _draw_wave(self):
+        cv = self.wave
+        cv.delete("all")
+        w, h = cv.winfo_width(), int(cv["height"])
+        n = max(10, w // 7)
+        if self._wave_peaks is not None and len(self._wave_peaks):
+            src = self._wave_peaks
+            peaks = [src[int(i * len(src) / n)] for i in range(n)]
+        else:
+            import math
+            peaks = [0.25 + 0.6 * abs(math.sin(i * 0.45)) * (0.6 + 0.4 * abs(math.sin(i * 1.7))) for i in range(n)]
+        lit = int(n * self._wave_frac)
+        for i, p in enumerate(peaks):
+            bh = max(3, int(p * (h - 4)))
+            x = i * 7 + 2
+            cv.create_line(x, (h - bh) / 2, x, (h + bh) / 2, width=4, capstyle="round",
+                           fill=C["accent"] if i < lit else C["wave_off"])
+
+    def _set_wave_from_job(self, job):
+        try:
+            import numpy as np
+            wavs = [np.abs(np.asarray(sg["wav"], dtype=np.float32)) for sg in job["segs"] if sg["wav"] is not None]
+            if not wavs:
+                return
+            a = np.concatenate(wavs)
+            k = 400
+            a = a[: len(a) // k * k].reshape(k, -1).max(axis=1)
+            self._wave_peaks = list(np.clip(a / (a.max() or 1), 0.08, 1.0))
+            self._wave_frac = 1.0
+            self._draw_wave()
+        except Exception:  # noqa: BLE001
+            traceback.print_exc()
+
+    def play_last(self):
+        if self.last_output and os.path.isfile(self.last_output) and sys.platform == "win32":
+            os.startfile(self.last_output)  # noqa: S606
+        elif not self.last_output:
+            self.status.set("Chưa có file nào. Bấm CHUYỂN ĐỔI trước.")
 
     # ---------- nạp model
     def _load_engine(self):
@@ -345,208 +501,234 @@ class App(tk.Tk):
     def refresh_voices(self, select=None):
         mine = [MY_PREFIX + n for n in self.engine.my_voices]
         values = mine + self.engine.preset_names()
-        self.voice_combo["values"] = values
+        self.voice_combo.configure(values=values or [""])
         self.my_list.delete(0, "end")
         for n in self.engine.my_voices:
             self.my_list.insert("end", n)
         want = select or self.cfg.get("voice")
         self.voice_var.set(want if want in values else (values[0] if values else ""))
 
-    # ---------- tab chuyển văn bản
+    def _on_voice_change(self, *_):
+        v = self.voice_var.get()
+        mine = v.startswith(MY_PREFIX)
+        self.voice_title.configure(text=v[len(MY_PREFIX):] if mine else (v or "—"))
+        self.voice_sub.configure(text="Giọng bạn tự tạo (clone)" if mine else "Giọng mẫu")
+
+    # ---------- trang chuyển văn bản
     def _build_tts_tab(self):
-        root = self.tab_tts
-        right = ttk.Frame(root)  # khung giọng đọc luôn giữ chỗ, ô văn bản co lại khi cửa sổ hẹp
-        right.pack(side="right", fill="y", padx=(4, 8), pady=8)
-        left = ttk.Frame(root)
-        left.pack(side="left", fill="both", expand=True, padx=(8, 4), pady=8)
+        root = self.pages["tts"]
+        root.grid_columnconfigure(0, weight=1)
+        root.grid_rowconfigure(0, weight=1)
 
-        bar = ttk.Frame(left)
-        bar.pack(fill="x")
-        ttk.Label(bar, text="Văn bản", font=("Segoe UI", 10, "bold")).pack(side="left")
-        ttk.Button(bar, text="Xóa", command=lambda: self.text.delete("1.0", "end")).pack(side="right")
-        ttk.Button(bar, text="Nhập từ file (txt, docx)", command=self.import_text).pack(side="right", padx=4)
-
-        bottom = ttk.Frame(left)  # các nút ở dưới được ưu tiên chỗ, ô văn bản co lại khi cửa sổ nhỏ
-        bottom.pack(side="bottom", fill="x")
-        frame = ttk.Frame(left)
-        frame.pack(fill="both", expand=True, pady=4)
-        self.text = tk.Text(frame, wrap="word", font=("Segoe UI", 11), undo=True)
-        sb = ttk.Scrollbar(frame, command=self.text.yview)
-        self.text.config(yscrollcommand=sb.set)
-        self.text.pack(side="left", fill="both", expand=True)
-        sb.pack(side="right", fill="y")
-        self.text.bind("<<Modified>>", self._on_text_change)
+        left = self.card(root)
+        left.grid(row=0, column=0, sticky="nsew", padx=(0, 14))
+        left.grid_columnconfigure(0, weight=1)
+        left.grid_rowconfigure(1, weight=1)
+        top = ctk.CTkFrame(left, fg_color="transparent")
+        top.grid(row=0, column=0, sticky="ew", padx=16, pady=(14, 6))
+        self.heading(top, "Văn bản").pack(side="left")
+        self.button(top, "Xóa", lambda: (self.text.delete("1.0", "end"), self._on_text_change()), width=60
+                    ).pack(side="right")
+        self.button(top, "📄  Nhập file (txt, docx)", self.import_text, width=170).pack(side="right", padx=6)
+        self.text = ctk.CTkTextbox(left, wrap="word", font=self.font(14), fg_color=C["card"], text_color="#d5d9e4",
+                                   border_width=0, undo=True, scrollbar_button_color=C["btn"])
+        self.text.grid(row=1, column=0, sticky="nsew", padx=10)
+        self.text.bind("<KeyRelease>", self._on_text_change)
+        self.text.bind("<<Paste>>", lambda _e: self.after(10, self._on_text_change))
         self.char_count = tk.StringVar(value="0 ký tự")
-        ttk.Label(bottom, textvariable=self.char_count).pack(anchor="w")
+        ctk.CTkLabel(left, textvariable=self.char_count, text_color="#6b7389", font=self.font(11)
+                     ).grid(row=2, column=0, sticky="w", padx=16)
 
-        out = ttk.Frame(bottom)
-        out.pack(fill="x", pady=(6, 0))
-        ttk.Label(out, text="Thư mục lưu:").pack(side="left")
+        out = ctk.CTkFrame(left, fg_color="transparent")
+        out.grid(row=3, column=0, sticky="ew", padx=16, pady=(6, 14))
+        out.grid_columnconfigure(1, weight=1)
+        ctk.CTkLabel(out, text="Lưu vào", text_color=C["muted"], font=self.font(12)).grid(row=0, column=0, sticky="w")
         onedrive_voice = os.path.join(os.path.expanduser("~"), "OneDrive", "Tài liệu", "voice")
         default_out = self.cfg.get("output_dir") or (
             onedrive_voice if os.path.isdir(onedrive_voice)
             else os.path.join(os.path.expanduser("~"), "Documents", "voice"))
         self.output_dir = tk.StringVar(value=default_out)
-        ttk.Entry(out, textvariable=self.output_dir).pack(side="left", fill="x", expand=True, padx=4)
-        ttk.Button(out, text="Chọn...", command=self.pick_output).pack(side="left")
-
-        row = ttk.Frame(bottom)
-        row.pack(fill="x", pady=4)
-        ttk.Label(row, text="Tên file (để trống = tự đặt):").pack(side="left")
+        self.entry(out, self.output_dir).grid(row=0, column=1, sticky="ew", padx=8)
+        self.button(out, "Chọn...", self.pick_output, width=70).grid(row=0, column=2, columnspan=2, sticky="ew")
+        ctk.CTkLabel(out, text="Tên file", text_color=C["muted"], font=self.font(12)
+                     ).grid(row=1, column=0, sticky="w", pady=(6, 0))
         self.file_name = tk.StringVar()
-        ttk.Entry(row, textvariable=self.file_name).pack(side="left", fill="x", expand=True, padx=4)
+        self.entry(out, self.file_name, placeholder_text="để trống = tự đặt").grid(
+            row=1, column=1, sticky="ew", padx=8, pady=(6, 0))
         self.fmt = tk.StringVar(value=self.cfg.get("format", "mp3"))
-        ttk.Combobox(row, textvariable=self.fmt, values=["mp3", "wav"], width=5, state="readonly").pack(side="left")
+        ctk.CTkSegmentedButton(out, values=["mp3", "wav"], variable=self.fmt, selected_color=C["accent"],
+                               selected_hover_color=C["accent_hover"], unselected_color=C["btn"],
+                               font=self.font(12)).grid(row=1, column=2, columnspan=2, sticky="ew", pady=(6, 0))
 
-        self.split_files = tk.BooleanVar(value=False)
-        ttk.Checkbutton(bottom, text="Mỗi đoạn (cách nhau 1 dòng trống) thành một file riêng",
-                        variable=self.split_files).pack(anchor="w")
-        self.auto_fix = tk.BooleanVar(value=self.cfg.get("auto_fix", True))
-        ttk.Checkbutton(bottom, text="Tự phát hiện câu đọc lỗi và đọc lại (chậm hơn một chút)",
-                        variable=self.auto_fix).pack(anchor="w")
-
-        btns = ttk.Frame(bottom)
-        btns.pack(fill="x", pady=(6, 0))
-        self.convert_btn = ttk.Button(btns, text="CHUYỂN ĐỔI", style="Big.TButton", command=self.convert)
-        self.convert_btn.pack(side="left", fill="x", expand=True)
-        ttk.Button(btns, text="Mở thư mục", command=self.open_output).pack(side="left", padx=6)
-
-        box = ttk.LabelFrame(right, text="Giọng đọc")
-        box.pack(fill="x")
+        right = ctk.CTkFrame(root, fg_color="transparent", width=300)
+        right.grid(row=0, column=1, sticky="ns")
+        vbox = self.card(right)
+        vbox.pack(fill="x")
+        self.heading(vbox, "Giọng đọc").pack(anchor="w", padx=16, pady=(14, 8))
+        sel = ctk.CTkFrame(vbox, fg_color="#1f2434", border_color=C["accent"], border_width=2, corner_radius=10)
+        sel.pack(fill="x", padx=14)
+        av = ctk.CTkFrame(sel, width=34, height=34, corner_radius=17, fg_color=C["accent"])
+        av.pack(side="left", padx=10, pady=10)
+        names = ctk.CTkFrame(sel, fg_color="transparent")
+        names.pack(side="left", fill="x", expand=True)
+        self.voice_title = ctk.CTkLabel(names, text="Hải Đăng", font=self.font(14, "bold"), text_color="white",
+                                        anchor="w", height=18)
+        self.voice_title.pack(anchor="w")
+        self.voice_sub = ctk.CTkLabel(names, text="Giọng mẫu", font=self.font(11), text_color=C["muted"],
+                                      anchor="w", height=14)
+        self.voice_sub.pack(anchor="w")
+        self.preview_btn = ctk.CTkButton(sel, text="▶", width=34, height=34, corner_radius=17, fg_color=C["btn"],
+                                         hover_color=C["btn_hover"], command=self.preview)
+        self.preview_btn.pack(side="right", padx=10)
         self.voice_var = tk.StringVar()
-        self.voice_combo = ttk.Combobox(box, textvariable=self.voice_var, state="readonly", width=34)
-        self.voice_combo.pack(fill="x", padx=8, pady=(8, 4))
-        ttk.Label(box, text="★ = giọng bạn tự tạo. Còn lại là giọng mẫu.", foreground="#666").pack(anchor="w", padx=8)
-        self.preview_btn = ttk.Button(box, text="▶ Nghe thử giọng này", command=self.preview)
-        self.preview_btn.pack(fill="x", padx=8, pady=8)
+        self.voice_var.trace_add("write", self._on_voice_change)
+        self.voice_combo = ctk.CTkOptionMenu(vbox, variable=self.voice_var, values=[""], fg_color=C["btn"],
+                                             button_color=C["btn"], button_hover_color=C["btn_hover"],
+                                             dropdown_fg_color=C["side"], dropdown_hover_color=C["nav_on"],
+                                             font=self.font(12), dropdown_font=self.font(12), dynamic_resizing=False)
+        self.voice_combo.pack(fill="x", padx=14, pady=(10, 4))
+        ctk.CTkLabel(vbox, text="Đổi giọng ở đây · ★ = giọng bạn tự tạo · ▶ nghe thử", text_color=C["muted"],
+                     font=self.font(11)).pack(anchor="w", padx=16, pady=(0, 12))
 
-        sbox = ttk.LabelFrame(right, text="Cài đặt")
-        sbox.pack(fill="x", pady=8)
+        sbox = self.card(right)
+        sbox.pack(fill="x", pady=14)
+        self.heading(sbox, "Cài đặt").pack(anchor="w", padx=16, pady=(14, 2))
         self.speed = self._slider(sbox, "Tốc độ đọc", 0.7, 1.4, self.cfg.get("speed", 1.0))
         self.temperature = self._slider(sbox, "Biểu cảm (thấp = đều, ổn định)", 0.3, 1.0,
                                         self.cfg.get("temperature", 0.6))
-        ttk.Label(right, foreground="#666", justify="left", text=(
-            "Mẹo:\n"
-            "• Chèn [cười], [thở dài], [hắng giọng]\n  vào văn bản để thêm cảm xúc.\n"
-            "• Nếu đọc lỗi/lặp chữ, giảm Biểu cảm\n  xuống khoảng 0.5–0.6.\n"
-            "• Văn bản dài sẽ tự chia nhỏ để đọc.")).pack(anchor="w", pady=6)
+        self.split_files = tk.BooleanVar(value=False)
+        self.auto_fix = tk.BooleanVar(value=self.cfg.get("auto_fix", True))
+        self.check(sbox, "Tự phát hiện câu lỗi và đọc lại", self.auto_fix).pack(anchor="w", padx=16, pady=(4, 6))
+        self.check(sbox, "Mỗi đoạn thành một file riêng", self.split_files).pack(anchor="w", padx=16, pady=(0, 14))
+
+        self.convert_btn = self.button(right, "▶  CHUYỂN ĐỔI", self.convert, primary=True)
+        self.convert_btn.pack(fill="x")
+        ctk.CTkLabel(right, justify="left", text_color="#5c6479", font=self.font(11), text=(
+            "Mẹo: chèn [cười], [thở dài], [hắng giọng] để thêm\ncảm xúc. Đọc lỗi/lặp chữ thì giảm Biểu cảm."
+        )).pack(anchor="w", padx=4, pady=10)
 
     def _slider(self, parent, label, lo, hi, value):
         var = tk.DoubleVar(value=value)
-        row = ttk.Frame(parent)
-        row.pack(fill="x", padx=8, pady=(6, 0))
-        ttk.Label(row, text=label).pack(side="left")
-        val = ttk.Label(row, width=5, anchor="e")
+        row = ctk.CTkFrame(parent, fg_color="transparent")
+        row.pack(fill="x", padx=16, pady=(8, 0))
+        ctk.CTkLabel(row, text=label, text_color=C["soft"], font=self.font(13)).pack(side="left")
+        val = ctk.CTkLabel(row, text="", text_color=C["text"], font=self.font(13, "bold"))
         val.pack(side="right")
-        upd = lambda *_: val.config(text=f"{var.get():.2f}")
+        upd = lambda *_: val.configure(text=f"{var.get():.2f}")
         var.trace_add("write", upd)
         upd()
-        ttk.Scale(parent, from_=lo, to=hi, variable=var).pack(fill="x", padx=8, pady=(0, 6))
+        ctk.CTkSlider(parent, from_=lo, to=hi, variable=var, progress_color=C["accent"], button_color="white",
+                      button_hover_color=C["soft"], fg_color="#2a3044", height=16).pack(fill="x", padx=10, pady=(2, 4))
         return var
 
-    # ---------- tab sửa câu lỗi
+    # ---------- trang sửa câu lỗi
     def _build_fix_tab(self):
-        root = self.tab_fix
-        ttk.Label(root, justify="left", text=(
-            "Sau khi CHUYỂN ĐỔI, mọi câu hiện ở đây. Câu có dấu ⚠ là câu tool nghi bị lỗi.\n"
-            "Bấm đúp một câu để nghe. Câu nào vấp thì bấm \"Đọc lại câu này\" (mỗi lần đọc ra một kiểu khác),\n"
-            "hoặc sửa chữ (vd. viết số thành chữ, tách câu dài) rồi đọc lại. Xong bấm LƯU LẠI FILE.")
-                  ).pack(anchor="w", padx=12, pady=10)
-        body = ttk.Frame(root)
-        body.pack(fill="both", expand=True, padx=12)
-        self.seg_list = tk.Listbox(body, font=("Segoe UI", 10), activestyle="dotbox")
-        sb = ttk.Scrollbar(body, command=self.seg_list.yview)
+        root = self.pages["fix"]
+        root.grid_columnconfigure(0, weight=1)
+        root.grid_rowconfigure(1, weight=1)
+        ctk.CTkLabel(root, justify="left", anchor="w", text_color=C["soft"], font=self.font(13), text=(
+            "Sau khi CHUYỂN ĐỔI, mọi câu hiện ở đây. Câu màu đỏ có dấu ⚠ là câu tool nghi bị lỗi.\n"
+            "Bấm đúp một câu để nghe. Câu nào vấp thì bấm \"Đọc lại câu này\" (mỗi lần ra một kiểu khác), "
+            "hoặc sửa chữ rồi đọc lại. Xong bấm LƯU LẠI FILE.")).grid(row=0, column=0, columnspan=2, sticky="w",
+                                                                    pady=(0, 12))
+        box = self.card(root)
+        box.grid(row=1, column=0, sticky="nsew", padx=(0, 14))
+        self.seg_list = self.listbox(box)
+        sb = ctk.CTkScrollbar(box, command=self.seg_list.yview, button_color=C["btn"])
         self.seg_list.config(yscrollcommand=sb.set)
-        self.seg_list.pack(side="left", fill="both", expand=True)
-        sb.pack(side="left", fill="y")
+        sb.pack(side="right", fill="y", padx=(0, 4), pady=8)
+        self.seg_list.pack(side="left", fill="both", expand=True, padx=(12, 4), pady=12)
         self.seg_list.bind("<Double-Button-1>", lambda _e: self.play_segment())
-        side = ttk.Frame(body)
-        side.pack(side="left", fill="y", padx=(8, 0))
-        ttk.Button(side, text="▶ Nghe câu này", command=self.play_segment).pack(fill="x")
-        self.redo_btn = ttk.Button(side, text="↻ Đọc lại câu này", command=self.redo_segment)
-        self.redo_btn.pack(fill="x", pady=6)
-        self.edit_btn = ttk.Button(side, text="✎ Sửa chữ rồi đọc lại", command=self.edit_segment)
+        side = ctk.CTkFrame(root, fg_color="transparent", width=230)
+        side.grid(row=1, column=1, sticky="ns")
+        self.button(side, "▶  Nghe câu này", self.play_segment, height=38).pack(fill="x")
+        self.redo_btn = self.button(side, "↻  Đọc lại câu này", self.redo_segment, height=38)
+        self.redo_btn.pack(fill="x", pady=8)
+        self.edit_btn = self.button(side, "✎  Sửa chữ rồi đọc lại", self.edit_segment, height=38)
         self.edit_btn.pack(fill="x")
-        ttk.Button(side, text="Chuyển tới câu ⚠ tiếp theo", command=self.next_flagged).pack(fill="x", pady=6)
-        self.save_btn = ttk.Button(side, text="LƯU LẠI FILE", style="Big.TButton", command=self.save_job)
-        self.save_btn.pack(fill="x", pady=(20, 0))
-        self.fix_info = tk.StringVar(value="Chưa có kết quả. Hãy chuyển đổi ở tab đầu.")
-        ttk.Label(root, textvariable=self.fix_info, foreground="#666").pack(anchor="w", padx=12, pady=8)
+        self.button(side, "Tới câu ⚠ tiếp theo", self.next_flagged, height=38).pack(fill="x", pady=8)
+        self.save_btn = self.button(side, "LƯU LẠI FILE", self.save_job, primary=True)
+        self.save_btn.pack(fill="x", pady=(18, 0))
+        self.fix_info = tk.StringVar(value="Chưa có kết quả. Hãy chuyển đổi ở trang đầu.")
+        ctk.CTkLabel(root, textvariable=self.fix_info, text_color=C["muted"], font=self.font(12)
+                     ).grid(row=2, column=0, sticky="w", pady=(8, 0))
 
-    # ---------- tab từ điển
+    # ---------- trang từ điển
     def _build_dict_tab(self):
-        root = self.tab_dict
-        ttk.Label(root, justify="left", text=(
+        root = self.pages["dict"]
+        ctk.CTkLabel(root, justify="left", anchor="w", text_color=C["soft"], font=self.font(13), text=(
             "Từ nào tool đọc sai thì thêm vào đây, mỗi dòng một từ theo dạng:  chữ gốc => cách đọc\n"
-            "Tool sẽ tự thay trước khi đọc (không đổi văn bản của bạn). Ví dụ:")).pack(anchor="w", padx=12, pady=(10, 0))
-        ttk.Label(root, foreground="#666", justify="left", text=(
-            "AI => ây ai\nYouTube => diu túp\nTP.HCM => thành phố Hồ Chí Minh\nk => nghìn")).pack(anchor="w", padx=24, pady=4)
-        self.dict_text = tk.Text(root, font=("Consolas", 11), height=18)
-        self.dict_text.pack(fill="both", expand=True, padx=12, pady=6)
+            "Tool sẽ tự thay trước khi đọc (không đổi văn bản của bạn).")).pack(anchor="w")
+        ctk.CTkLabel(root, justify="left", anchor="w", text_color=C["muted"], font=ctk.CTkFont("Consolas", 12), text=(
+            "Ví dụ:  AI => ây ai   ·   YouTube => diu túp   ·   TP.HCM => thành phố Hồ Chí Minh   ·   k => nghìn"
+        )).pack(anchor="w", pady=(4, 10))
+        box = self.card(root)
+        box.pack(fill="both", expand=True)
+        self.dict_text = ctk.CTkTextbox(box, font=ctk.CTkFont("Consolas", 14), fg_color=C["card"],
+                                        text_color="#d5d9e4", border_width=0)
+        self.dict_text.pack(fill="both", expand=True, padx=10, pady=10)
         self.dict_text.insert("1.0", self.cfg.get("dictionary", "AI => ây ai\nYouTube => diu túp\n"))
-        ttk.Button(root, text="Lưu từ điển", command=self.remember).pack(anchor="e", padx=12, pady=(0, 10))
+        self.button(root, "Lưu từ điển", self.remember, primary=True, width=180).pack(anchor="e", pady=(12, 0))
 
     def dictionary(self):
         return parse_dictionary(self.dict_text.get("1.0", "end-1c"))
 
-    # ---------- tab tạo giọng
+    # ---------- trang tạo giọng
     def _build_clone_tab(self):
-        root = self.tab_clone
-        ttk.Label(root, justify="left", text=(
-            "Tạo giọng riêng từ file ghi âm (mp3, wav, m4a, mp4...). Tool chỉ cần 3–8 giây giọng nói rõ ràng.\n"
+        root = self.pages["clone"]
+        ctk.CTkLabel(root, justify="left", anchor="w", text_color=C["soft"], font=self.font(13), text=(
+            "Tạo giọng riêng từ file ghi âm (mp3, wav, m4a, mp4...). Chỉ cần 3–8 giây giọng nói rõ ràng.\n"
             "• Chọn đoạn nói liền mạch, không nhạc nền, không người khác chen vào. Tool sẽ tự lọc ồn.\n"
             "• Giọng sẽ bắt chước cả cách đọc của đoạn mẫu, nên chọn đoạn đọc đúng kiểu bạn muốn.\n"
-            "• Chỉ clone giọng của bạn hoặc người đã đồng ý.")).pack(anchor="w", padx=12, pady=12)
+            "• Chỉ clone giọng của bạn hoặc người đã đồng ý.")).pack(anchor="w", pady=(0, 12))
 
-        form = ttk.Frame(root)
-        form.pack(fill="x", padx=12)
-        ttk.Label(form, text="File ghi âm:").grid(row=0, column=0, sticky="w", pady=4)
+        form = self.card(root)
+        form.pack(fill="x")
+        form.grid_columnconfigure(1, weight=1)
+        lab = lambda r, t: ctk.CTkLabel(form, text=t, text_color=C["soft"], font=self.font(13)).grid(
+            row=r, column=0, sticky="w", padx=16, pady=6)
+        lab(0, "File ghi âm")
         self.src_path = tk.StringVar()
-        ttk.Entry(form, textvariable=self.src_path, width=70).grid(row=0, column=1, sticky="we", padx=4)
-        ttk.Button(form, text="Chọn...", command=self.pick_source).grid(row=0, column=2)
+        self.entry(form, self.src_path).grid(row=0, column=1, sticky="ew", padx=6, pady=(14, 6))
+        self.button(form, "Chọn...", self.pick_source, width=80).grid(row=0, column=2, padx=(0, 16), pady=(14, 6))
         self.src_info = tk.StringVar()
-        ttk.Label(form, textvariable=self.src_info, foreground="#666").grid(row=1, column=1, sticky="w")
-
-        ttk.Label(form, text="Bắt đầu từ giây:").grid(row=2, column=0, sticky="w", pady=4)
-        self.start_sec = tk.DoubleVar(value=0.0)
-        ttk.Spinbox(form, from_=0, to=36000, increment=0.5, textvariable=self.start_sec, width=10
-                    ).grid(row=2, column=1, sticky="w", padx=4)
-        ttk.Label(form, text="Độ dài đoạn mẫu (giây):").grid(row=3, column=0, sticky="w", pady=4)
-        self.len_sec = tk.DoubleVar(value=8.0)
-        ttk.Spinbox(form, from_=3, to=8, increment=0.5, textvariable=self.len_sec, width=10
-                    ).grid(row=3, column=1, sticky="w", padx=4)
-        ttk.Label(form, text="Tên giọng:").grid(row=4, column=0, sticky="w", pady=4)
+        ctk.CTkLabel(form, textvariable=self.src_info, text_color=C["muted"], font=self.font(12)
+                     ).grid(row=1, column=1, sticky="w", padx=6)
+        lab(2, "Bắt đầu từ giây")
+        self.start_sec = tk.StringVar(value="0")
+        self.entry(form, self.start_sec, width=90).grid(row=2, column=1, sticky="w", padx=6)
+        lab(3, "Độ dài đoạn mẫu (3–8 giây)")
+        self.len_sec = tk.StringVar(value="8")
+        self.entry(form, self.len_sec, width=90).grid(row=3, column=1, sticky="w", padx=6)
+        lab(4, "Tên giọng")
         self.clone_name = tk.StringVar(value="Giọng của tôi")
-        ttk.Entry(form, textvariable=self.clone_name, width=40).grid(row=4, column=1, sticky="w", padx=4)
+        self.entry(form, self.clone_name, width=280).grid(row=4, column=1, sticky="w", padx=6)
         self.denoise = tk.BooleanVar(value=True)
-        ttk.Checkbutton(form, text="Lọc tiếng ồn (nên bật)", variable=self.denoise).grid(
-            row=5, column=1, sticky="w", padx=4, pady=4)
-        form.columnconfigure(1, weight=1)
-
-        bb = ttk.Frame(root)
-        bb.pack(fill="x", padx=12, pady=8)
-        self.listen_clip_btn = ttk.Button(bb, text="▶ Nghe đoạn mẫu đã cắt", command=self.listen_clip)
+        self.check(form, "Lọc tiếng ồn (nên bật)", self.denoise).grid(row=5, column=1, sticky="w", padx=6, pady=8)
+        bb = ctk.CTkFrame(form, fg_color="transparent")
+        bb.grid(row=6, column=0, columnspan=3, sticky="ew", padx=16, pady=(4, 16))
+        self.listen_clip_btn = self.button(bb, "▶  Nghe đoạn mẫu đã cắt", self.listen_clip, height=46, width=200)
         self.listen_clip_btn.pack(side="left")
-        self.clone_btn = ttk.Button(bb, text="TẠO GIỌNG", style="Big.TButton", command=self.create_voice)
-        self.clone_btn.pack(side="left", fill="x", expand=True, padx=8)
+        self.clone_btn = self.button(bb, "TẠO GIỌNG", self.create_voice, primary=True)
+        self.clone_btn.pack(side="left", fill="x", expand=True, padx=(10, 0))
 
-        mbox = ttk.LabelFrame(root, text="Giọng của tôi")
-        mbox.pack(fill="both", expand=True, padx=12, pady=8)
-        self.my_list = tk.Listbox(mbox, height=6)
-        self.my_list.pack(side="left", fill="both", expand=True, padx=8, pady=8)
-        side = ttk.Frame(mbox)
-        side.pack(side="right", fill="y", padx=8, pady=8)
-        ttk.Button(side, text="Dùng giọng này", command=self.use_selected).pack(fill="x")
-        ttk.Button(side, text="Xóa giọng", command=self.delete_selected).pack(fill="x", pady=6)
+        mbox = self.card(root)
+        mbox.pack(fill="both", expand=True, pady=(14, 0))
+        self.heading(mbox, "Giọng của tôi").pack(anchor="w", padx=16, pady=(14, 0))
+        self.my_list = self.listbox(mbox, height=5)
+        self.my_list.pack(side="left", fill="both", expand=True, padx=16, pady=12)
+        side = ctk.CTkFrame(mbox, fg_color="transparent")
+        side.pack(side="right", fill="y", padx=16, pady=12)
+        self.button(side, "Dùng giọng này", self.use_selected, width=150).pack(fill="x")
+        self.button(side, "Xóa giọng", self.delete_selected, width=150).pack(fill="x", pady=8)
 
     # ---------- hành động
     def _set_buttons(self, on):
         for b in (self.convert_btn, self.clone_btn, self.preview_btn, self.redo_btn, self.edit_btn, self.save_btn):
-            b.state(["!disabled"] if on else ["disabled"])
+            b.configure(state="normal" if on else "disabled")
 
     def _on_text_change(self, _e=None):
-        self.char_count.set(f"{len(self.text.get('1.0', 'end-1c')):,} ký tự")
-        self.text.edit_modified(False)
+        self.char_count.set(f"{len(self.text.get('1.0', 'end-1c')):,} ký tự".replace(",", "."))
 
     def import_text(self):
         path = filedialog.askopenfilename(filetypes=[("Văn bản", "*.txt *.docx"), ("Tất cả", "*.*")])
@@ -555,6 +737,7 @@ class App(tk.Tk):
         try:
             self.text.delete("1.0", "end")
             self.text.insert("1.0", read_text_file(path))
+            self._on_text_change()
             if not self.file_name.get().strip():
                 self.file_name.set(os.path.splitext(os.path.basename(path))[0])
         except Exception as e:  # noqa: BLE001
@@ -613,7 +796,9 @@ class App(tk.Tk):
                 path = os.path.join(out_dir, f"{name} ({n}).{ext}")
                 n += 1
             paths.append(path)
-        self.progress.config(maximum=len(segs), value=0)
+        self._prog_max = len(segs)
+        self._wave_peaks = None
+        self._set_prog(0)
         job = {"segs": segs, "paths": paths, "voice": voice, "temp": temp, "speed": speed, "words": words}
 
         def work():
@@ -626,20 +811,24 @@ class App(tk.Tk):
                     sg["wav"], sg["warn"] = self.engine.speak_checked(spoken, voice, temp)
                 else:
                     sg["wav"] = self.engine.speak(spoken, voice, temp)
-                self.after(0, self.progress.config, {"value": i})
+                self.after(0, self._set_prog, i)
             self.write_job(job)
             return time.time() - t0
 
         def done(secs):
             self.job = job
+            self.last_output = paths[0]
+            self._set_wave_from_job(job)
             self.refresh_segments()
             bad = sum(1 for sg in segs if sg["warn"])
-            msg = f"Xong trong {secs:.0f} giây! Đã lưu {len(paths)} file: {paths[-1]}"
+            msg = f"Xong trong {secs:.0f} giây · {os.path.basename(paths[-1])}"
+            if len(paths) > 1:
+                msg = f"Xong trong {secs:.0f} giây · đã lưu {len(paths)} file"
             if bad:
-                msg += f"  |  Còn {bad} câu nghi lỗi, xem tab Sửa câu đọc lỗi."
+                msg += f"  ·  {bad} câu nghi lỗi, xem trang Sửa câu đọc lỗi."
             self.status.set(msg)
             if len(paths) == 1:
-                extra = f"\n\nCó {bad} câu tool nghi bị lỗi, bạn có thể nghe lại ở tab \"Sửa câu đọc lỗi\"." if bad else ""
+                extra = f"\n\nCó {bad} câu tool nghi bị lỗi, bạn có thể nghe lại ở trang \"Sửa câu đọc lỗi\"." if bad else ""
                 if messagebox.askyesno(APP_NAME, f"Đã tạo xong:\n{paths[0]}{extra}\n\nNghe thử luôn?") \
                         and sys.platform == "win32":
                     os.startfile(paths[0])  # noqa: S606
@@ -671,7 +860,7 @@ class App(tk.Tk):
             txt = sg["text"] if len(sg["text"]) < 140 else sg["text"][:137] + "..."
             self.seg_list.insert("end", f"{mark}{i:>3}. {txt}")
             if sg["warn"]:
-                self.seg_list.itemconfig(i - 1, foreground="#c0392b")
+                self.seg_list.itemconfig(i - 1, foreground=C["warn"])
         bad = sum(1 for sg in self.job["segs"] if sg["warn"])
         self.fix_info.set(f"{len(self.job['segs'])} câu, {bad} câu nghi lỗi. File: " + ", ".join(
             os.path.basename(p) for p in self.job["paths"]))
@@ -726,11 +915,12 @@ class App(tk.Tk):
         i = self._seg_index()
         if i is None or self.busy:
             return
-        win = tk.Toplevel(self)
+        win = ctk.CTkToplevel(self, fg_color=C["bg"])
         win.title(f"Sửa câu {i + 1}")
-        win.geometry("700x220")
-        box = tk.Text(win, wrap="word", font=("Segoe UI", 11), height=6)
-        box.pack(fill="both", expand=True, padx=10, pady=10)
+        win.geometry("720x240")
+        box = ctk.CTkTextbox(win, wrap="word", font=self.font(14), fg_color=C["card"], border_color=C["line"],
+                             border_width=1, text_color="#d5d9e4")
+        box.pack(fill="both", expand=True, padx=14, pady=14)
         box.insert("1.0", self.job["segs"][i]["text"])
 
         def ok():
@@ -739,9 +929,9 @@ class App(tk.Tk):
             if t:
                 self._redo(i, t)
 
-        ttk.Button(win, text="Đọc lại với chữ mới", command=ok).pack(pady=(0, 10))
+        self.button(win, "Đọc lại với chữ mới", ok, primary=True, width=220).pack(pady=(0, 14))
         win.transient(self)
-        win.grab_set()
+        win.after(100, win.grab_set)
 
     def next_flagged(self):
         if not self.job:
@@ -768,7 +958,8 @@ class App(tk.Tk):
             return job["paths"]
 
         def done(paths):
-            self.status.set("Đã lưu lại: " + ", ".join(paths))
+            self._set_wave_from_job(job)
+            self.status.set("Đã lưu lại: " + ", ".join(os.path.basename(p) for p in paths))
             if len(paths) == 1 and messagebox.askyesno(APP_NAME, f"Đã lưu lại:\n{paths[0]}\n\nNghe thử?") \
                     and sys.platform == "win32":
                 os.startfile(paths[0])  # noqa: S606
@@ -805,6 +996,12 @@ class App(tk.Tk):
             except Exception:  # noqa: BLE001
                 self.src_info.set("")
 
+    def _seconds(self, var, default):
+        try:
+            return float(var.get().replace(",", "."))
+        except ValueError:
+            return default
+
     def listen_clip(self):
         src = self.src_path.get().strip()
         if not os.path.isfile(src):
@@ -812,8 +1009,8 @@ class App(tk.Tk):
             return
         path = os.path.join(tempfile.gettempdir(), "voicetool_clip.wav")
         try:
-            run_ffmpeg(["-ss", f"{self.start_sec.get():.2f}", "-t", f"{self.len_sec.get():.2f}", "-i", src,
-                        "-ac", "1", "-ar", "44100", path])
+            run_ffmpeg(["-ss", f"{self._seconds(self.start_sec, 0.0):.2f}",
+                        "-t", f"{self._seconds(self.len_sec, 8.0):.2f}", "-i", src, "-ac", "1", "-ar", "44100", path])
             if sys.platform == "win32":
                 os.startfile(path)  # noqa: S606
         except Exception as e:  # noqa: BLE001
@@ -828,7 +1025,9 @@ class App(tk.Tk):
             return
         if not messagebox.askyesno(APP_NAME, "Xác nhận: đây là giọng của bạn hoặc bạn đã được người đó đồng ý?"):
             return
-        start, length, den = self.start_sec.get(), min(8.0, max(3.0, self.len_sec.get())), self.denoise.get()
+        start = self._seconds(self.start_sec, 0.0)
+        length = min(8.0, max(3.0, self._seconds(self.len_sec, 8.0)))
+        den = self.denoise.get()
 
         def work():
             return self.engine.create_voice(name, src, start, length, den)
@@ -836,8 +1035,8 @@ class App(tk.Tk):
         def done(saved):
             self.refresh_voices(select=MY_PREFIX + saved)
             self.remember()
-            self.status.set(f"Đã tạo giọng \"{saved}\". Bấm 'Nghe thử giọng này' ở tab đầu để kiểm tra.")
-            messagebox.showinfo(APP_NAME, f"Đã tạo giọng \"{saved}\"!\nGiọng đã được chọn sẵn ở tab Chuyển văn bản.")
+            self.status.set(f"Đã tạo giọng \"{saved}\". Bấm ▶ cạnh tên giọng ở trang đầu để nghe thử.")
+            messagebox.showinfo(APP_NAME, f"Đã tạo giọng \"{saved}\"!\nGiọng đã được chọn sẵn ở trang Chuyển thành giọng.")
 
         self.run_bg(work, done, "Đang lọc ồn và tạo giọng...")
 
@@ -850,6 +1049,7 @@ class App(tk.Tk):
         if n:
             self.voice_var.set(MY_PREFIX + n)
             self.status.set(f"Đã chọn giọng {n}.")
+            self.show_page("tts")
 
     def delete_selected(self):
         n = self._selected_my_voice()

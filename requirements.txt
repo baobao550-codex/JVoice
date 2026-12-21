@@ -1,3 +1,5 @@
 vieneu
 imageio-ffmpeg
 tokenizers<1
+customtkinter
+pillow
