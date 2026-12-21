@@ -1,0 +1,18 @@
+JVOICE - mien phi, chay offline tren may
+========================================
+1. Chay CAI_DAT.bat (chi 1 lan, can mang).
+2. Mo MO_TOOL.bat. Lan dau se tai model (vai tram MB), cho thanh trang thai bao "San sang".
+3. Tab "Chuyen van ban thanh giong": dan van ban, chon giong, bam CHUYEN DOI. File MP3 luu vao thu muc da chon.
+4. Tab "Tao giong cua toi": chon file ghi am, chon doan 3-8 giay noi ro nhat, dat ten, bam TAO GIONG.
+   Giong moi co dau sao (*) trong danh sach giong.
+
+TU CAP NHAT: moi lan mo MO_TOOL.bat, JVoice tu kiem tra ban moi tren GitHub
+(github.com/baobao550-codex/JVoice). Co ban moi thi tu tai, cai, roi mo. Khong co mang thi bo qua.
+- Repo de rieng tu: dan token chi-doc vao %APPDATA%\MyVoiceTool\github_token.txt
+- Muon tat tu cap nhat: tao file trong %APPDATA%\MyVoiceTool\tat_cap_nhat.txt
+Giong clone, tu dien, cai dat KHONG bi anh huong khi cap nhat.
+
+Giong cua ban luu tai: %APPDATA%\MyVoiceTool\giong_cua_toi
+Neu loi: xem %APPDATA%\MyVoiceTool\log.txt
+
+Engine: VieNeu-TTS v3 Turbo (Apache 2.0) - https://github.com/pnnbao97/VieNeu-TTS

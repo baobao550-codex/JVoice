@@ -1,0 +1,3 @@
+vieneu
+imageio-ffmpeg
+tokenizers<1
