@@ -14,6 +14,7 @@ import tempfile
 import threading
 import time
 import traceback
+import unicodedata
 import zipfile
 from xml.etree import ElementTree
 
@@ -142,10 +143,13 @@ def split_paragraphs(text):
 
 def split_sentences(paragraph, max_chars=220):
     """Chia một đoạn thành các câu (gộp câu ngắn, tối đa ~max_chars ký tự mỗi phần)."""
-    sents = [x.strip() for x in re.split(r"(?<=[.!?…])\s+|\n+", paragraph) if x.strip()]
+    # không cắt ở dấu chấm nằm trong [thẻ]
+    sents = [x.strip() for x in re.split(r"(?<=[.!?…])\s+(?![^\[\]\n]*\])|\n+", paragraph) if x.strip()]
     out, cur = [], ""
     for x in sents:
-        if cur and (len(cur) >= 60 or len(cur) + 1 + len(x) > max_chars):  # chỉ gộp câu rất ngắn
+        if cur and not re.search(r"\w", TAG_RE.sub("", x)):  # chỉ có thẻ: gắn vào câu trước
+            cur += " " + x
+        elif cur and (len(cur) >= 60 or len(cur) + 1 + len(x) > max_chars):  # chỉ gộp câu rất ngắn
             out.append(cur)
             cur = x
         else:
@@ -164,8 +168,9 @@ def check_take(wav, text):
     Tiếng Việt đọc thường ~3-6 tiếng/giây; lệch nhiều là dấu hiệu vấp, lặp, nuốt chữ."""
     import numpy as np
     dur = len(wav) / SAMPLE_RATE
-    syl = count_syllables(text)
-    lo, hi = syl * 0.13 + 0.3, syl * 0.33 + 1.0
+    sounds = len(SOUND_RE.findall(text))  # tiếng cười, thở dài... dài ngắn tùy lần đọc
+    syl = count_syllables(SOUND_RE.sub(" ", text))
+    lo, hi = syl * 0.13 + 0.3, syl * 0.33 + 1.0 + 2.0 * sounds
     if dur > hi:
         return dur / hi - 1, "dài bất thường (có thể lặp/vấp)"
     if dur < lo:
@@ -205,6 +210,107 @@ def parse_dictionary(raw):
         if a.strip():
             entries.append((a.strip(), b.strip()))
     return entries
+
+
+# ----------------------------------------------------------------- thẻ biểu cảm
+# Engine chỉ tạo được 3 âm: [cười], [thở dài], [hắng giọng]; thẻ khác nó đọc thành chữ.
+# Vì vậy JVoice tự hiểu các cách viết khác nhau và quy về: 1 trong 3 âm đó, một khoảng lặng, hoặc bỏ qua.
+TAG_RE = re.compile(r"\[[^\[\]\n]{1,60}\]|\([^()\n]{1,40}\)")
+SOUND_RE = re.compile(r"\[(?:cười|thở dài|hắng giọng)\]")
+_NUMBERS = {"nửa": 0.5, "một": 1, "hai": 2, "vài": 2, "ba": 3, "bốn": 4, "năm": 5}
+_HOW = (r"(?: (?:khẽ|nhẹ|nhàng|lớn|to|nhỏ|khúc|khích|ha|hả|hì|hihi|haha|hehe|mỉa|mai|nhạt|buồn|gượng|gạo|khổ|khinh|bỉ|trừ|"
+        r"khoái|chí|sảng|vui|vẻ|thành|tiếng|phá|lên|một|cái|hơi|hiền|ấm|áp|ngượng|ngùng|chua|chát|cay|đắng|lạnh|lùng|rộ|"
+        r"giòn|tan|xòa|xoà|mệt|mỏi|nặng|nề|não|chán|nản|thất|vọng|nhõm|dài|ra|rất|thật|softly|quietly|loudly|lightly))*")
+_SOUND_TAGS = [
+    ("[cười]", r"(?:bật |phì |khẽ |phá lên )?cười" + _HOW
+     + r"|(?:soft |light |small )?(?:laugh|chuckle|giggle)(?:s|ing)?" + _HOW),
+    ("[thở dài]", r"(?:khẽ )?thở (?:dài|hắt|phào|ra)" + _HOW + r"|(?:soft |deep )?sigh(?:s|ing)?" + _HOW),
+    ("[hắng giọng]", r"(?:khẽ )?(?:hắng giọng|đằng hắng|tằng hắng)" + _HOW + r"|ho (?:khẽ|nhẹ|khan)"
+     r"|clear(?:s|ing)? (?:his |her )?throat"),
+]
+_PAUSE = (r"(?:tạm )?(?:ngừng|ngưng|dừng|nghỉ|ngắt)(?: nghỉ)?|(?:khoảng |im )?lặng|pause|silence|beat"
+          r"|lấy hơi|hít(?: vào| thở)?(?: thật)?(?: sâu)?")
+_PAUSE_HOW = (r"(?: (?:lại|giọng|nửa|một|hai|vài|ba|bốn|năm|nhịp|chút|lát|lúc|hơi|giây|s|sec|seconds?|ngắn|dài|lâu|rất|nhẹ|"
+              r"khoảng|trong|sâu|short|long|\d+(?:[.,]\d+)?(?:s|giây)?))*")
+
+
+def _plain(t):
+    t = unicodedata.normalize("NFD", t.lower().replace("đ", "d"))
+    return "".join(c for c in t if unicodedata.category(c) != "Mn")
+
+
+def _tag_match(pattern, name):
+    """Khớp cả thẻ; thẻ gõ không dấu ([cuoi khe]) thì so với mẫu bỏ dấu."""
+    return re.fullmatch(_plain(pattern) if name.isascii() else pattern, name)
+
+
+def _pause_seconds(name):
+    """Độ dài khoảng lặng của thẻ ngừng/nghỉ, hoặc None nếu không phải thẻ đó."""
+    if not _tag_match(f"(?:short |long )?(?:{_PAUSE}){_PAUSE_HOW}", name):
+        return None
+    words = _plain(name)
+    m = re.search(r"\d+(?:[.,]\d+)?", words)
+    num = float(m.group().replace(",", ".")) if m else next(
+        (v for k, v in _NUMBERS.items() if re.search(rf"\b{_plain(k)}\b", words)), None)
+    if re.search(r"giay|\bs\b|\ds\b|sec", words):
+        return min(num or 1.0, 10.0)
+    if re.search(r"\b(dai|lau|long)\b", words):
+        return 1.5
+    if "nhip" in words:
+        return min(0.6 * (num or 1), 10.0)
+    if re.search(r"\b(ngan|nhe|chut|short)\b", words):
+        return 0.4
+    return min(num, 10.0) if m else 0.6
+
+
+def _resolve_tag(tag):
+    """Thẻ -> danh sách tác dụng (chuỗi = âm của engine, số = giây lặng); None = không biết thẻ này."""
+    name = " ".join(unicodedata.normalize("NFC", tag[1:-1]).lower().strip(" .…!").split())
+
+    def one(n):
+        for sound, pattern in _SOUND_TAGS:
+            if _tag_match(pattern, n):
+                return sound
+        return _pause_seconds(n)
+
+    whole = one(name)
+    if whole is not None:
+        return [whole]
+    parts = [one(n) for n in re.split(r"\s*[,;/+]\s*|\s+(?:rồi|và)\s+", name) if n]  # [cười khẽ, ngừng một nhịp]
+    return parts if parts and None not in parts else None
+
+
+def parse_tags(text):
+    """Tách văn bản theo thẻ biểu cảm. Trả về (phần, thẻ bỏ qua): mỗi phần là chuỗi để đọc hoặc số giây lặng.
+    Thẻ [ngoặc vuông] không hiểu thì không đọc lên; (ngoặc tròn) và số như [1] thì giữ nguyên là văn bản."""
+    parts, buf, skipped, pos = [], "", [], 0
+
+    def flush():
+        nonlocal buf
+        t = re.sub(r"\s+([,.!?;:…])", r"\1", " ".join(buf.split()))
+        if re.search(r"\w", t):
+            parts.append(t)
+        buf = ""
+
+    for m in TAG_RE.finditer(text):
+        tag = m.group()
+        effects = _resolve_tag(tag)
+        if effects is None and (tag[0] == "(" or not re.search(r"[^\W\d_]", tag)):
+            continue
+        buf += text[pos:m.start()]
+        pos = m.end()
+        if effects is None:
+            skipped.append(tag)
+            buf += " "
+        for e in effects or []:
+            if isinstance(e, str):
+                buf += f" {e} "
+            else:
+                flush()
+                parts.append(e)
+    buf += text[pos:]
+    flush()
+    return parts, skipped
 
 
 # ----------------------------------------------------------------- engine
@@ -273,6 +379,27 @@ class Engine:
             if score == 0:
                 break
         return best[1], best[2]
+
+    def speak_tagged(self, text, voice, temperature, words=(), checked=True):
+        """Đọc một câu có thể chứa thẻ biểu cảm; thẻ ngừng/nghỉ thành khoảng lặng thật.
+        Trả về (wav, cảnh_báo)."""
+        import numpy as np
+        wavs, warns = [], []
+        for part in parse_tags(text)[0]:
+            if not isinstance(part, str):
+                wavs.append(np.zeros(int(SAMPLE_RATE * part), dtype=np.float32))
+                continue
+            # từ điển không được đụng vào thẻ
+            spoken = "".join(x if SOUND_RE.fullmatch(x) else apply_dictionary(x, words)
+                             for x in re.split(f"({SOUND_RE.pattern})", part))
+            wav, why = (self.speak_checked(spoken, voice, temperature) if checked
+                        else (self.speak(spoken, voice, temperature), ""))
+            wavs.append(np.asarray(wav, dtype=np.float32))
+            if why:
+                warns.append(why)
+        if not wavs:  # câu chỉ có thẻ không hỗ trợ
+            return np.zeros(int(SAMPLE_RATE * 0.05), dtype=np.float32), ""
+        return np.concatenate(wavs), "; ".join(dict.fromkeys(warns))
 
 
 # ----------------------------------------------------------------- giao diện (Studio tối)
@@ -715,7 +842,8 @@ class App(ctk.CTk):
         self.convert_btn = self.button(right, "▶  CHUYỂN ĐỔI", self.convert, primary=True)
         self.convert_btn.pack(fill="x")
         ctk.CTkLabel(right, justify="left", text_color="#5c6479", font=self.font(11), text=(
-            "Mẹo: chèn [cười], [thở dài], [hắng giọng] để thêm\ncảm xúc. Đọc lỗi/lặp chữ thì giảm Biểu cảm."
+            "Thẻ biểu cảm: [cười], [thở dài], [hắng giọng],\n[ngừng một nhịp], [nghỉ dài], [dừng 2 giây].\n"
+            "Đọc lỗi/lặp chữ thì giảm Biểu cảm."
         )).pack(anchor="w", padx=4, pady=10)
 
     def _slider(self, parent, label, lo, hi, value):
@@ -839,7 +967,12 @@ class App(ctk.CTk):
             b.configure(state="normal" if on else "disabled")
 
     def _on_text_change(self, _e=None):
-        self.char_count.set(f"{len(self.text.get('1.0', 'end-1c')):,} ký tự".replace(",", "."))
+        text = self.text.get("1.0", "end-1c")
+        info = f"{len(text):,} ký tự".replace(",", ".")
+        skipped = list(dict.fromkeys(parse_tags(text)[1]))
+        if skipped:
+            info += "  ·  Thẻ sẽ bỏ qua, không đọc: " + ", ".join(skipped[:4]) + (" ..." if len(skipped) > 4 else "")
+        self.char_count.set(info)
 
     def import_text(self):
         path = filedialog.askopenfilename(filetypes=[("Văn bản", "*.txt *.docx"), ("Tất cả", "*.*")])
@@ -884,6 +1017,7 @@ class App(ctk.CTk):
         if not text:
             messagebox.showwarning(APP_NAME, "Bạn chưa dán văn bản.")
             return
+        skipped = list(dict.fromkeys(parse_tags(text)[1]))
         self.remember()
         voice, temp, speed, ext = self.current_voice(), self.temperature.get(), self.speed.get(), self.fmt.get()
         auto, words = self.auto_fix.get(), self.dictionary()
@@ -917,11 +1051,7 @@ class App(ctk.CTk):
             t0 = time.time()
             for i, sg in enumerate(segs, 1):
                 self.after(0, self.status.set, f"Đang đọc câu {i}/{len(segs)}... ({int(time.time() - t0)} giây)")
-                spoken = apply_dictionary(sg["text"], words)
-                if auto:
-                    sg["wav"], sg["warn"] = self.engine.speak_checked(spoken, voice, temp)
-                else:
-                    sg["wav"] = self.engine.speak(spoken, voice, temp)
+                sg["wav"], sg["warn"] = self.engine.speak_tagged(sg["text"], voice, temp, words, checked=auto)
                 self.after(0, self._set_prog, i)
             self.write_job(job)
             return time.time() - t0
@@ -939,6 +1069,8 @@ class App(ctk.CTk):
                 msg += f"  ·  {bad} câu nghi lỗi, xem trang Sửa câu đọc lỗi."
             self.status.set(msg)
             extra = f"⚠ Có {bad} câu tool nghi bị lỗi, xem lại ở trang \"Sửa câu đọc lỗi\"." if bad else ""
+            if skipped:
+                extra += ("\n" if extra else "") + "Thẻ JVoice chưa làm được nên đã bỏ qua: " + ", ".join(skipped[:8])
             self.show_done("Đã tạo xong", paths, extra)
 
         self.run_bg(work, done, "Đang chuyển đổi...")
@@ -1001,8 +1133,7 @@ class App(ctk.CTk):
         voice, temp, words = job["voice"], self.temperature.get(), self.dictionary()
 
         def work():
-            spoken = apply_dictionary(sg["text"], words)
-            return self.engine.speak_checked(spoken, voice, temp)
+            return self.engine.speak_tagged(sg["text"], voice, temp, words)
 
         def done(res):
             sg["wav"], sg["warn"] = res
