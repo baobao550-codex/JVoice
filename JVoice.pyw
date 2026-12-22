@@ -280,27 +280,48 @@ C = {
 
 
 def make_logo(size):
-    """Logo JVoice: ô vuông bo góc chuyển màu tím -> xanh, chữ J + sóng âm."""
+    """Logo JVoice: ô vuông bo góc chuyển màu tím -> xanh, chữ J + sóng âm.
+    Vẽ ở cỡ lớn rồi thu nhỏ cho nét; cỡ <= 32 px dùng nét đậm, ít chi tiết hơn để vẫn đọc được."""
     from PIL import Image, ImageDraw
-    n = 128
-    grad = Image.new("RGB", (n, n))
+    n = 1024
+    grad = Image.new("RGB", (64, 64))
     a, b = (0x8b, 0x5c, 0xf6), (0x22, 0xd3, 0xee)
     px = grad.load()
-    for y in range(n):
-        for x in range(n):
-            t = (x + y) / (2 * n - 2)
+    for y in range(64):
+        for x in range(64):
+            t = (x + y) / 126
             px[x, y] = tuple(int(a[k] + (b[k] - a[k]) * t) for k in range(3))
     mask = Image.new("L", (n, n), 0)
-    ImageDraw.Draw(mask).rounded_rectangle((0, 0, n - 1, n - 1), radius=34, fill=255)
+    ImageDraw.Draw(mask).rounded_rectangle((0, 0, n - 1, n - 1), radius=n * 0.24, fill=255)
     img = Image.new("RGBA", (n, n), (0, 0, 0, 0))
-    img.paste(grad, (0, 0), mask)
+    img.paste(grad.resize((n, n), Image.BICUBIC), (0, 0), mask)
     d = ImageDraw.Draw(img)
-    w = 12
-    d.line((72, 28, 72, 78), fill="white", width=w)
-    d.arc((36, 60, 72 + w // 2, 96), start=0, end=180, fill="white", width=w)
-    d.line((94, 50, 94, 80), fill="white", width=9)
-    d.line((110, 60, 110, 70), fill="white", width=9)
+
+    def bar(x, top, bottom, w):  # thanh đứng bo tròn hai đầu, tâm x (đơn vị: phần trăm cạnh)
+        d.rounded_rectangle([v * n / 100 for v in (x - w / 2, top, x + w / 2, bottom)], radius=w * n / 200, fill="white")
+
+    def letter_j(x, top, bottom, r, w):  # x = tâm nét đứng, r = bán kính móc (tính ở tâm nét)
+        cx, cy = x - r, bottom - r - w / 2
+        d.rounded_rectangle([v * n / 100 for v in (x - w / 2, top, x + w / 2, cy + w / 2)], radius=w * n / 200, fill="white")
+        o = r + w / 2
+        d.arc([v * n / 100 for v in (cx - o, cy - o, cx + o, cy + o)], start=0, end=180, fill="white", width=round(w * n / 100))
+        e = cx - r
+        d.ellipse([v * n / 100 for v in (e - w / 2, cy - w / 2, e + w / 2, cy + w / 2)], fill="white")
+
+    if size <= 32:
+        letter_j(56.5, 16, 84, 18, 15)
+        bar(81.5, 36, 64, 11)
+    else:
+        letter_j(52.5, 20, 80, 16, 11)
+        bar(68.5, 36, 64, 7)
+        bar(81.5, 43, 57, 7)
     return img.resize((size, size), Image.LANCZOS)
+
+
+def save_icon(path):
+    """Ghi file .ico có đủ cỡ, mỗi cỡ vẽ riêng."""
+    imgs = [make_logo(s) for s in (256, 128, 64, 48, 40, 32, 24, 20, 16)]
+    imgs[0].save(path, format="ICO", sizes=[i.size for i in imgs], append_images=imgs[1:])
 
 
 class App(ctk.CTk):
@@ -334,7 +355,7 @@ class App(ctk.CTk):
             if sys.platform == "win32":  # biểu tượng JVoice trên thanh tiêu đề + thanh tác vụ (thay logo Python)
                 os.makedirs(APP_DIR, exist_ok=True)
                 self._ico = os.path.join(APP_DIR, "jvoice.ico")
-                logo.save(self._ico, sizes=[(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)])
+                save_icon(self._ico)
                 self.iconbitmap(self._ico)
                 self.iconbitmap(default=self._ico)
         except Exception:  # noqa: BLE001
