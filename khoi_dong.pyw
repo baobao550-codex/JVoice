@@ -1,6 +1,10 @@
 # -*- coding: utf-8 -*-
 """
-Trình khởi động JVoice: kiểm tra bản mới trên GitHub, tự cập nhật, rồi mở JVoice.
+Trình khởi động JVoice + bộ cập nhật từ GitHub.
+
+- Mở JVoice ngay, không tự cập nhật lúc khởi động. Khi GitHub có bản mới, trong JVoice
+  hiện nút "Cập nhật"; bấm là JVoice tải bản mới, rồi gọi file này để mở lại.
+- Thư viện (requirements.txt) đổi thì cài lại sau khi JVoice đã đóng, để không bị khóa file.
 
 - Chỉ dùng thư viện có sẵn của Python, không cần cài gì thêm.
 - Không có mạng hoặc GitHub lỗi -> bỏ qua, mở JVoice như bình thường.
@@ -26,6 +30,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 APP_DIR = os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"), "MyVoiceTool")
 TOKEN_FILE = os.path.join(APP_DIR, "github_token.txt")
 DISABLE_FILE = os.path.join(APP_DIR, "tat_cap_nhat.txt")
+PIP_PENDING = os.path.join(APP_DIR, "can_cai_thu_vien.txt")  # có file này = còn phải chạy pip
 LOG_FILE = os.path.join(APP_DIR, "log.txt")
 NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
 # không bao giờ ghi đè / xóa những thứ này trong thư mục cài đặt
@@ -77,7 +82,9 @@ def remote_version():
     return _request(url, "application/vnd.github.raw", 8).decode("utf-8").strip()
 
 
-def download_and_install(status):
+def download_and_install(status, run_pip=True):
+    """Tải bản mới và chép đè. Trả về True nếu requirements.txt đổi.
+    run_pip=False: chưa chạy pip, chỉ đánh dấu để lần mở sau chạy (khi JVoice đã đóng)."""
     status("Đang tải bản mới...")
     data = _request(f"https://api.github.com/repos/{REPO}/zipball/{BRANCH}", "application/vnd.github+json", 120)
     tmp = tempfile.mkdtemp(prefix="jvoice_")
@@ -103,16 +110,48 @@ def download_and_install(status):
                         _move_aside(d)
                     shutil.copyfile(s, d)
 
-        if _read(os.path.join(HERE, "requirements.txt")) != old_req:
-            status("Đang cập nhật thư viện (có thể mất vài phút)...")
-            py = os.path.join(HERE, ".venv", "Scripts", "python.exe")
-            if not os.path.exists(py):
-                py = sys.executable
-            r = subprocess.run([py, "-m", "pip", "install", "--upgrade", "-r", os.path.join(HERE, "requirements.txt")],
-                               capture_output=True, text=True, creationflags=NO_WINDOW)
-            log("pip: " + (r.stdout[-2000:] + r.stderr[-2000:]).strip())
+        req_changed = _read(os.path.join(HERE, "requirements.txt")) != old_req
+        if req_changed:
+            if run_pip:
+                install_requirements(status)
+            else:
+                os.makedirs(APP_DIR, exist_ok=True)
+                open(PIP_PENDING, "w").close()
+        return req_changed
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+def install_requirements(status):
+    status("Đang cập nhật thư viện (có thể mất vài phút)...")
+    py = os.path.join(HERE, ".venv", "Scripts", "python.exe")
+    if not os.path.exists(py):
+        py = sys.executable
+    r = subprocess.run([py, "-m", "pip", "install", "--upgrade", "-r", os.path.join(HERE, "requirements.txt")],
+                       capture_output=True, text=True, creationflags=NO_WINDOW)
+    log("pip: " + (r.stdout[-2000:] + r.stderr[-2000:]).strip())
+    if r.returncode == 0:
+        try:
+            os.remove(PIP_PENDING)
+        except OSError:
+            pass
+
+
+def can_update():
+    """Tắt cập nhật bằng file tat_cap_nhat.txt; thư mục phát triển (.git) cũng không cập nhật."""
+    return not (os.path.exists(DISABLE_FILE) or os.path.isdir(os.path.join(HERE, ".git")))
+
+
+def newer_version():
+    """Phiên bản mới hơn trên GitHub, hoặc None. Không ném lỗi ra ngoài."""
+    if not can_update():
+        return None
+    try:
+        new = remote_version()
+        return new if parse_version(new) > parse_version(local_version()) else None
+    except Exception:  # noqa: BLE001
+        log("khong kiem tra duoc ban moi:\n" + traceback.format_exc())
+        return None
 
 
 def _move_aside(path):
@@ -133,55 +172,39 @@ def _read(path):
         return None
 
 
-def check_and_update(status):
-    """Trả về (đã_cập_nhật, phiên_bản_mới). Không bao giờ ném lỗi ra ngoài."""
-    if os.path.exists(DISABLE_FILE) or os.path.isdir(os.path.join(HERE, ".git")):
-        return False, None  # tắt cập nhật, hoặc đây là thư mục phát triển
-    try:
-        cur, new = local_version(), remote_version()
-        if parse_version(new) <= parse_version(cur):
-            return False, None
-        log(f"co ban moi {new} (dang dung {cur})")
-        download_and_install(status)
-        log(f"da cap nhat len {new}")
-        return True, new
-    except Exception:  # noqa: BLE001
-        log("khong cap nhat duoc:\n" + traceback.format_exc())
-        return False, None
-
-
-def launch_app():
+def pythonw():
     exe = sys.executable
     if exe.lower().endswith("python.exe"):
         exe = exe[:-10] + "pythonw.exe"
-    subprocess.Popen([exe, os.path.join(HERE, "JVoice.pyw")], cwd=HERE)
+    return exe
+
+
+def launch_app():
+    subprocess.Popen([pythonw(), os.path.join(HERE, "JVoice.pyw")], cwd=HERE)
+
+
+def restart_after_update():
+    """JVoice gọi hàm này sau khi tải bản mới, ngay trước khi tự đóng."""
+    subprocess.Popen([pythonw(), os.path.join(HERE, "khoi_dong.pyw"), "--sau-cap-nhat"], cwd=HERE)
 
 
 def main():
-    # cửa sổ nhỏ chỉ hiện khi thật sự có bản mới, để lần mở bình thường không bị chậm
-    result = {}
-    t = threading.Thread(target=lambda: result.update(r=check_and_update(lambda m: result.update(msg=m))), daemon=True)
-    t.start()
-    t.join(1.5)
-    if t.is_alive() or result.get("r", (False,))[0]:
+    if "--sau-cap-nhat" in sys.argv:
+        time.sleep(1.5)  # chờ cửa sổ JVoice cũ đóng hẳn
+    if os.path.exists(PIP_PENDING):  # bản mới cần thư viện mới: cài khi JVoice chưa mở
         import tkinter as tk
         root = tk.Tk()
         root.title("JVoice")
         root.resizable(False, False)
-        var = tk.StringVar(value="Đang kiểm tra bản mới...")
+        var = tk.StringVar(value="Đang cập nhật thư viện cho bản mới (có thể mất vài phút)...")
         tk.Label(root, textvariable=var, font=("Segoe UI", 11), padx=30, pady=20).pack()
         root.eval("tk::PlaceWindow . center")
+        t = threading.Thread(target=install_requirements, args=(lambda m: None,), daemon=True)
+        t.start()
 
         def poll():
-            if result.get("msg"):
-                var.set(result["msg"])
             if t.is_alive():
-                root.after(200, poll)
-                return
-            ok, ver = result.get("r", (False, None))
-            if ok:
-                var.set(f"Đã cập nhật JVoice lên bản {ver}. Đang mở...")
-                root.after(1500, root.destroy)
+                root.after(300, poll)
             else:
                 root.destroy()
         poll()

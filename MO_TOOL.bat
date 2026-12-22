@@ -5,5 +5,5 @@ if not exist ".venv\Scripts\pythonw.exe" (
   pause
   exit /b 1
 )
-rem khoi_dong.pyw tu kiem tra ban moi tren GitHub, cap nhat roi mo JVoice
+rem khoi_dong.pyw mo JVoice (nut Cap nhat nam trong app)
 start "" ".venv\Scripts\pythonw.exe" "%~dp0khoi_dong.pyw"

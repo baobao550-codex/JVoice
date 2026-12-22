@@ -9,8 +9,8 @@ Chuyển văn bản tiếng Việt thành giọng nói. Miễn phí, chạy offl
 
 `JVoice.exe` chỉ là trình mở nhỏ (không chứa Python), cần nằm cùng thư mục với các file còn lại. `MO_TOOL.bat` vẫn dùng được thay thế.
 
-## Tự cập nhật
-`JVoice.exe` chạy `khoi_dong.pyw`: so `VERSION` trên máy với `VERSION` ở nhánh `main`. Có bản mới thì tải về, chép đè các file đã đổi (không đụng `.venv`), cài lại thư viện nếu `requirements.txt` đổi, rồi mở `JVoice.pyw`.
+## Cập nhật
+Khi chạy, JVoice so `VERSION` trên máy với `VERSION` ở nhánh `main` (lúc mở và mỗi 3 giờ). Có bản mới thì hiện nút **Cập nhật lên vX** ở cột trái. Bấm nút: tải bản mới, chép đè các file đã đổi (không đụng `.venv`), rồi mở lại qua `khoi_dong.pyw --sau-cap-nhat`. Nếu `requirements.txt` đổi, `khoi_dong.pyw` cài lại thư viện trước khi mở JVoice (lúc JVoice đã đóng, để không bị khóa file).
 
 **Phát hành bản mới:** sửa code, tăng số trong `VERSION` (vd `1.0.0` → `1.0.1`), push lên `main`.
 
