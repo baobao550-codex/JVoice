@@ -7,8 +7,9 @@ JVOICE - mien phi, chay offline tren may
 4. Trang "Giong cua toi": chon file ghi am, chon doan 3-8 giay noi ro nhat, dat ten, bam TAO GIONG.
    Giong moi co dau sao (*) trong danh sach giong.
 
-THE BIEU CAM: [cười], [cười khẽ], [thở dài], [hắng giọng] tao am that;
+THE BIEU CAM: [cười], [cười nhẹ], [thở dài], [hắng giọng] tao am that;
 [ngừng một nhịp], [nghỉ dài], [dừng 2 giây] tao khoang lang that.
+[cười khẽ] duoc bo qua, khong co tieng cuoi.
 The khac (vd [thì thầm]) khong duoc doc len, JVoice se bao ten the da bo qua.
 
 CAP NHAT: khi GitHub (github.com/baobao550-codex/JVoice) co ban moi, o cot ben trai JVoice

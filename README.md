@@ -10,8 +10,9 @@ Chuyển văn bản tiếng Việt thành giọng nói. Miễn phí, chạy offl
 `JVoice.exe` chỉ là trình mở nhỏ (không chứa Python), cần nằm cùng thư mục với các file còn lại. `MO_TOOL.bat` vẫn dùng được thay thế.
 
 ## Thẻ biểu cảm
-- Có âm thật: `[cười]` (cả `[cười khẽ]`, `[cười nhẹ]`...), `[thở dài]`, `[hắng giọng]`. Engine chỉ có một kiểu cho mỗi âm nên các biến thể nghe như nhau.
+- Có âm thật: `[cười]` (cả `[cười nhẹ]`, `[cười lớn]`...), `[thở dài]`, `[hắng giọng]`. Engine chỉ có một kiểu cho mỗi âm nên các biến thể nghe như nhau.
 - Khoảng lặng thật: `[ngừng một nhịp]`, `[nghỉ ngắn]`, `[nghỉ dài]`, `[dừng 2 giây]`, `[hít sâu]`...
+- `[cười khẽ]`: cố ý không tạo tiếng cười và không đọc lên.
 - Thẻ `[...]` khác (vd `[thì thầm]`) không được đọc lên; JVoice báo tên các thẻ đã bỏ qua.
 
 ## Cập nhật

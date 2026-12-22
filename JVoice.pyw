@@ -230,6 +230,8 @@ _SOUND_TAGS = [
     ("[hắng giọng]", r"(?:khẽ )?(?:hắng giọng|đằng hắng|tằng hắng)" + _HOW + r"|ho (?:khẽ|nhẹ|khan)"
      r"|clear(?:s|ing)? (?:his |her )?throat"),
 ]
+# [cười khẽ]: người dùng không muốn có tiếng cười (engine cười quá ngắn, nghe cụt) -> hiểu thẻ nhưng không tạo âm
+_SILENT_TAG = r"(?:khẽ cười|cười (?:rất |hơi )?khẽ)" + _HOW
 _PAUSE = (r"(?:tạm )?(?:ngừng|ngưng|dừng|nghỉ|ngắt)(?: nghỉ)?|(?:khoảng |im )?lặng|pause|silence|beat"
           r"|lấy hơi|hít(?: vào| thở)?(?: thật)?(?: sâu)?")
 _PAUSE_HOW = (r"(?: (?:lại|giọng|nửa|một|hai|vài|ba|bốn|năm|nhịp|chút|lát|lúc|hơi|giây|s|sec|seconds?|ngắn|dài|lâu|rất|nhẹ|"
@@ -269,7 +271,9 @@ def _resolve_tag(tag):
     """Thẻ -> danh sách tác dụng (chuỗi = âm của engine, số = giây lặng); None = không biết thẻ này."""
     name = " ".join(unicodedata.normalize("NFC", tag[1:-1]).lower().strip(" .…!").split())
 
-    def one(n):
+    def one(n):  # 0 = hiểu thẻ nhưng cố ý không tạo âm
+        if _tag_match(_SILENT_TAG, n):
+            return 0
         for sound, pattern in _SOUND_TAGS:
             if _tag_match(pattern, n):
                 return sound
@@ -277,9 +281,9 @@ def _resolve_tag(tag):
 
     whole = one(name)
     if whole is not None:
-        return [whole]
+        return [whole] if whole else []
     parts = [one(n) for n in re.split(r"\s*[,;/+]\s*|\s+(?:rồi|và)\s+", name) if n]  # [cười khẽ, ngừng một nhịp]
-    return parts if parts and None not in parts else None
+    return [p for p in parts if p] if parts and None not in parts else None
 
 
 def parse_tags(text):
@@ -303,7 +307,7 @@ def parse_tags(text):
         pos = m.end()
         if effects is None:
             skipped.append(tag)
-            buf += " "
+        buf += " "
         for e in effects or []:
             if isinstance(e, str):
                 buf += f" {e} "
