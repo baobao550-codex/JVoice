@@ -99,6 +99,8 @@ def download_and_install(status):
             for name in filenames:
                 s, d = os.path.join(dirpath, name), os.path.join(dest_dir, name)
                 if _read(s) != _read(d):  # chỉ ghi file đã thay đổi
+                    if name.lower().endswith(".exe") and os.path.exists(d):
+                        _move_aside(d)
                     shutil.copyfile(s, d)
 
         if _read(os.path.join(HERE, "requirements.txt")) != old_req:
@@ -111,6 +113,16 @@ def download_and_install(status):
             log("pip: " + (r.stdout[-2000:] + r.stderr[-2000:]).strip())
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _move_aside(path):
+    """JVoice.exe có thể đang chạy: Windows không cho ghi đè nhưng cho đổi tên."""
+    old = path + ".cu"
+    try:
+        os.remove(old)
+    except OSError:
+        pass
+    os.replace(path, old)
 
 
 def _read(path):

@@ -18,6 +18,6 @@ echo Dang cai thu vien (mat vai phut)...
 ".venv\Scripts\python.exe" -m pip install --upgrade pip
 ".venv\Scripts\python.exe" -m pip install --upgrade -r requirements.txt || (echo Loi cai thu vien & pause & exit /b 1)
 echo.
-echo ==== Xong! Bay gio mo file MO_TOOL.bat de dung. ====
+echo ==== Xong! Bay gio mo file JVoice.exe de dung. ====
 echo (Lan dau mo tool se tai model giong noi khoang vai tram MB.)
 pause
