@@ -2,8 +2,8 @@ JVOICE - mien phi, chay offline tren may
 ========================================
 1. Chay CAI_DAT.bat (chi 1 lan, can mang).
 2. Mo MO_TOOL.bat. Lan dau se tai model (vai tram MB), cho thanh trang thai bao "San sang".
-3. Tab "Chuyen van ban thanh giong": dan van ban, chon giong, bam CHUYEN DOI. File MP3 luu vao thu muc da chon.
-4. Tab "Tao giong cua toi": chon file ghi am, chon doan 3-8 giay noi ro nhat, dat ten, bam TAO GIONG.
+3. Trang "Chuyen thanh giong" (menu ben trai): dan van ban, chon giong, bam CHUYEN DOI. File MP3 luu vao thu muc da chon.
+4. Trang "Giong cua toi": chon file ghi am, chon doan 3-8 giay noi ro nhat, dat ten, bam TAO GIONG.
    Giong moi co dau sao (*) trong danh sach giong.
 
 TU CAP NHAT: moi lan mo MO_TOOL.bat, JVoice tu kiem tra ban moi tren GitHub
