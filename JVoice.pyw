@@ -319,6 +319,7 @@ class App(ctk.CTk):
         self.ready = False
         self.job = None  # kết quả lần chuyển đổi gần nhất, để sửa từng câu
         self.last_output = None
+        self._ico = None
         self._prog_max = 1
         self._wave_peaks = None
         self._wave_frac = 0.0
@@ -329,7 +330,13 @@ class App(ctk.CTk):
             self._logo = ctk.CTkImage(logo, size=(36, 36))
             from PIL import ImageTk
             self._icon = ImageTk.PhotoImage(logo.resize((64, 64)))
-            self.iconphoto(True, self._icon)  # biểu tượng JVoice trên thanh tác vụ
+            self.iconphoto(True, self._icon)
+            if sys.platform == "win32":  # biểu tượng JVoice trên thanh tiêu đề + thanh tác vụ (thay logo Python)
+                os.makedirs(APP_DIR, exist_ok=True)
+                self._ico = os.path.join(APP_DIR, "jvoice.ico")
+                logo.save(self._ico, sizes=[(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)])
+                self.iconbitmap(self._ico)
+                self.iconbitmap(default=self._ico)
         except Exception:  # noqa: BLE001
             traceback.print_exc()
 
@@ -429,8 +436,77 @@ class App(ctk.CTk):
         self.status = tk.StringVar(value="Đang nạp model giọng nói (lần đầu sẽ tải về khoảng vài trăm MB, chờ chút)...")
         ctk.CTkLabel(bar, textvariable=self.status, anchor="w", text_color=C["muted"], font=self.font(12)
                      ).grid(row=1, column=1, sticky="ew", pady=(2, 10))
-        self.open_btn = self.button(bar, "📂  Mở thư mục", self.open_output, width=130)
+        self.path_label = ctk.CTkLabel(bar, text="", anchor="w", text_color=C["accent2"], font=self.font(12, "bold"),
+                                       cursor="hand2")
+        self.path_label.bind("<Button-1>", lambda _e: self.reveal(self.last_output))
+        self.open_btn = self.button(bar, "📂  Mở thư mục", self.open_last_folder, width=130)
         self.open_btn.grid(row=0, column=2, rowspan=2, padx=14)
+
+    def set_last_output(self, path):
+        """Ghi nhớ file vừa xuất và hiện đường dẫn (bấm vào để mở thư mục chứa file)."""
+        self.last_output = path
+        self.path_label.configure(text=f"📁  {path}   (bấm để mở thư mục)")
+        self.path_label.grid(row=2, column=1, sticky="ew", pady=(0, 10))
+
+    def reveal(self, path):
+        """Mở thư mục chứa file và chọn sẵn file đó trong File Explorer."""
+        if not path:
+            return
+        if sys.platform == "win32" and os.path.isfile(path):
+            subprocess.Popen(["explorer", "/select,", os.path.normpath(path)])  # noqa: S603,S607
+        else:
+            d = os.path.dirname(path)
+            os.makedirs(d, exist_ok=True)
+            if sys.platform == "win32":
+                os.startfile(d)  # noqa: S606
+
+    def open_last_folder(self):
+        if self.last_output:
+            self.reveal(self.last_output)
+        else:
+            self.open_output()
+
+    def show_done(self, title, paths, extra=""):
+        """Hộp thoại khi xuất xong: hiện đường dẫn, nút Nghe / Mở thư mục."""
+        win = ctk.CTkToplevel(self, fg_color=C["bg"])
+        win.title(APP_NAME)
+        win.resizable(False, False)
+        if self._ico:
+            win.after(250, lambda: win.iconbitmap(self._ico))
+        box = self.card(win)
+        box.pack(fill="both", expand=True, padx=14, pady=14)
+        ctk.CTkLabel(box, text="  " + title, image=self._logo, compound="left", font=self.font(17, "bold"),
+                     text_color="white").pack(anchor="w", padx=16, pady=(14, 8))
+        ctk.CTkLabel(box, text="Đã lưu tại:" if len(paths) == 1 else f"Đã lưu {len(paths)} file, file đầu tiên:",
+                     text_color=C["muted"], font=self.font(12)).pack(anchor="w", padx=16)
+        path_var = tk.StringVar(value=paths[0])
+        e = self.entry(box, path_var, width=560, state="readonly")
+        e.pack(fill="x", padx=16, pady=(4, 6))
+        if extra:
+            ctk.CTkLabel(box, text=extra, text_color=C["warn"], font=self.font(12), justify="left"
+                         ).pack(anchor="w", padx=16)
+        row = ctk.CTkFrame(box, fg_color="transparent")
+        row.pack(fill="x", padx=16, pady=(10, 16))
+
+        def play():
+            if sys.platform == "win32":
+                os.startfile(paths[0])  # noqa: S606
+
+        def copy():
+            self.clipboard_clear()
+            self.clipboard_append(paths[0])
+            self.status.set("Đã chép đường dẫn.")
+
+        self.button(row, "📂  Mở thư mục", lambda: self.reveal(paths[0]), primary=True, width=170).pack(side="left")
+        self.button(row, "▶  Nghe", play, height=46, width=100).pack(side="left", padx=8)
+        self.button(row, "Chép đường dẫn", copy, height=46, width=140).pack(side="left")
+        self.button(row, "Đóng", win.destroy, height=46, width=80).pack(side="right")
+        win.transient(self)
+        win.update_idletasks()  # đặt hộp thoại giữa cửa sổ JVoice
+        x = self.winfo_rootx() + (self.winfo_width() - win.winfo_reqwidth()) // 2
+        y = self.winfo_rooty() + (self.winfo_height() - win.winfo_reqheight()) // 3
+        win.geometry(f"+{max(0, x)}+{max(0, y)}")
+        win.after(100, win.lift)
 
     def _set_prog(self, value):
         self._wave_frac = max(0.0, min(1.0, value / max(1, self._prog_max)))
@@ -817,7 +893,7 @@ class App(ctk.CTk):
 
         def done(secs):
             self.job = job
-            self.last_output = paths[0]
+            self.set_last_output(paths[0])
             self._set_wave_from_job(job)
             self.refresh_segments()
             bad = sum(1 for sg in segs if sg["warn"])
@@ -827,13 +903,8 @@ class App(ctk.CTk):
             if bad:
                 msg += f"  ·  {bad} câu nghi lỗi, xem trang Sửa câu đọc lỗi."
             self.status.set(msg)
-            if len(paths) == 1:
-                extra = f"\n\nCó {bad} câu tool nghi bị lỗi, bạn có thể nghe lại ở trang \"Sửa câu đọc lỗi\"." if bad else ""
-                if messagebox.askyesno(APP_NAME, f"Đã tạo xong:\n{paths[0]}{extra}\n\nNghe thử luôn?") \
-                        and sys.platform == "win32":
-                    os.startfile(paths[0])  # noqa: S606
-            else:
-                messagebox.showinfo(APP_NAME, f"Đã tạo {len(paths)} file trong:\n{out_dir}")
+            extra = f"⚠ Có {bad} câu tool nghi bị lỗi, xem lại ở trang \"Sửa câu đọc lỗi\"." if bad else ""
+            self.show_done("Đã tạo xong", paths, extra)
 
         self.run_bg(work, done, "Đang chuyển đổi...")
 
@@ -960,9 +1031,8 @@ class App(ctk.CTk):
         def done(paths):
             self._set_wave_from_job(job)
             self.status.set("Đã lưu lại: " + ", ".join(os.path.basename(p) for p in paths))
-            if len(paths) == 1 and messagebox.askyesno(APP_NAME, f"Đã lưu lại:\n{paths[0]}\n\nNghe thử?") \
-                    and sys.platform == "win32":
-                os.startfile(paths[0])  # noqa: S606
+            self.set_last_output(paths[0])
+            self.show_done("Đã lưu lại", paths)
 
         self.run_bg(work, done, "Đang lưu lại file...")
 
@@ -1094,4 +1164,10 @@ if __name__ == "__main__":
     if sys.stderr is None or sys.stdout is None:  # chạy bằng pythonw: ghi lỗi ra file log
         os.makedirs(APP_DIR, exist_ok=True)
         sys.stdout = sys.stderr = open(os.path.join(APP_DIR, "log.txt"), "a", encoding="utf-8", buffering=1)
+    if sys.platform == "win32":  # để Windows coi JVoice là app riêng, không gộp chung biểu tượng Python
+        try:
+            import ctypes
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("baobao550.JVoice")
+        except Exception:  # noqa: BLE001
+            pass
     App().mainloop()
