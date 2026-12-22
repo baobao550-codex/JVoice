@@ -7,10 +7,10 @@ JVOICE - mien phi, chay offline tren may
 4. Trang "Giong cua toi": chon file ghi am, chon doan 3-8 giay noi ro nhat, dat ten, bam TAO GIONG.
    Giong moi co dau sao (*) trong danh sach giong.
 
-TU CAP NHAT: moi lan mo JVoice.exe, JVoice tu kiem tra ban moi tren GitHub
-(github.com/baobao550-codex/JVoice). Co ban moi thi tu tai, cai, roi mo. Khong co mang thi bo qua.
+CAP NHAT: khi GitHub (github.com/baobao550-codex/JVoice) co ban moi, o cot ben trai JVoice
+hien nut "Cap nhat len vX". Bam nut la JVoice tu tai ban moi, dong lai va tu mo lai.
 - Repo de rieng tu: dan token chi-doc vao %APPDATA%\MyVoiceTool\github_token.txt
-- Muon tat tu cap nhat: tao file trong %APPDATA%\MyVoiceTool\tat_cap_nhat.txt
+- Muon tat kiem tra cap nhat: tao file trong %APPDATA%\MyVoiceTool\tat_cap_nhat.txt
 Giong clone, tu dien, cai dat KHONG bi anh huong khi cap nhat.
 
 Neu JVoice.exe bi phan mem diet virus chan: mo MO_TOOL.bat thay the, chuc nang giong het.

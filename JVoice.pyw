@@ -36,6 +36,13 @@ def _read_version():
 
 
 APP_VERSION = _read_version()
+
+
+def load_updater():
+    """Nạp khoi_dong.pyw (bộ cập nhật) như một module."""
+    from importlib.machinery import SourceFileLoader
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "khoi_dong.pyw")
+    return SourceFileLoader("jvoice_updater", path).load_module()
 VOICES_DIR = os.path.join(APP_DIR, "giong_cua_toi")
 CONFIG_PATH = os.path.join(APP_DIR, "config.json")
 SAMPLE_RATE = 48000
@@ -383,6 +390,8 @@ class App(ctk.CTk):
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self._set_buttons(False)
         threading.Thread(target=self._load_engine, daemon=True).start()
+        self.new_version = None
+        self.after(3000, self.check_update)
 
     # ---------- khung chung
     def font(self, size=13, weight="normal"):
@@ -435,8 +444,13 @@ class App(ctk.CTk):
                               command=lambda k=key: self.show_page(k))
             b.pack(fill="x", padx=12, pady=2)
             self.nav[key] = b
-        ctk.CTkLabel(side, text=f"Phiên bản {APP_VERSION}\nChạy offline · Miễn phí\nEngine: VieNeu-TTS", justify="left",
-                     text_color="#5c6479", font=self.font(11)).pack(side="bottom", anchor="w", padx=20, pady=16)
+        self.version_label = ctk.CTkLabel(side, text=f"Phiên bản {APP_VERSION}\nChạy offline · Miễn phí\nEngine: VieNeu-TTS", justify="left",
+                     text_color="#5c6479", font=self.font(11))
+        self.version_label.pack(side="bottom", anchor="w", padx=20, pady=16)
+        # nút cập nhật: chỉ hiện khi GitHub có bản mới
+        self.update_btn = ctk.CTkButton(side, text="⬆  Cập nhật", height=40, corner_radius=8,
+                                        fg_color=C["accent"], hover_color=C["accent_hover"], text_color="white",
+                                        font=self.font(13, "bold"), command=self.do_update)
 
     def show_page(self, key):
         self.pages[key].tkraise()
@@ -1148,8 +1162,70 @@ class App(ctk.CTk):
             self.engine.delete_voice(n)
             self.refresh_voices()
 
+    # ---------- cập nhật từ GitHub
+    def check_update(self):
+        """Hỏi GitHub ở luồng nền; có bản mới thì hiện nút Cập nhật. Tự hỏi lại mỗi 3 giờ."""
+        def work():
+            try:
+                new = load_updater().newer_version()
+            except Exception:  # noqa: BLE001
+                traceback.print_exc()
+                new = None
+            self.after(0, self._show_update, new)
+        threading.Thread(target=work, daemon=True).start()
+        self.after(3 * 3600 * 1000, self.check_update)
+
+    def _show_update(self, new):
+        if not new or new == self.new_version:
+            return
+        self.new_version = new
+        self.update_btn.configure(text=f"⬆  Cập nhật lên v{new}", state="normal")
+        self.update_btn.pack(side="bottom", fill="x", padx=12, pady=(0, 4), before=self.version_label)
+        if not self.busy:
+            self.status.set(f"Có bản JVoice mới (v{new}). Bấm nút \"Cập nhật\" ở cột bên trái.")
+
+    def do_update(self):
+        if not self.new_version:
+            return
+        if self.busy:
+            messagebox.showinfo(APP_NAME, "JVoice đang chạy việc khác. Chờ xong rồi bấm Cập nhật nhé.")
+            return
+        if self.job and not messagebox.askyesno(
+                APP_NAME, "Cập nhật xong JVoice sẽ tự mở lại, danh sách câu ở trang \"Sửa câu đọc lỗi\" sẽ mất.\n"
+                          "File đã xuất vẫn còn nguyên. Cập nhật luôn?"):
+            return
+        updater = load_updater()
+        self.update_btn.configure(state="disabled", text="Đang cập nhật...")
+
+        def status(msg):
+            self.after(0, self.status.set, msg)
+
+        def work():
+            updater.download_and_install(status, run_pip=False)  # thư viện mới (nếu có) cài khi mở lại
+
+        def done(_res):
+            updater.log(f"da cap nhat len {self.new_version} tu nut trong app")
+            self.status.set(f"Đã tải bản {self.new_version}. Đang mở lại JVoice...")
+            self.after(800, lambda: self._restart(updater))
+
+        def failed(err):
+            updater.log(f"cap nhat that bai: {err!r}")
+            self.update_btn.configure(state="normal", text=f"⬆  Thử cập nhật lại (v{self.new_version})")
+            self.status.set("Chưa cập nhật được. Kiểm tra mạng rồi bấm lại nút Cập nhật.")
+            messagebox.showerror(APP_NAME, f"Chưa cập nhật được (kiểm tra mạng rồi thử lại).\n\nChi tiết: {err}")
+
+        self.run_bg(work, done, f"Đang tải JVoice v{self.new_version}...", failed=failed)
+
+    def _restart(self, updater):
+        try:
+            self.remember()
+        except Exception:  # noqa: BLE001
+            pass
+        updater.restart_after_update()
+        self.destroy()
+
     # ---------- chạy nền
-    def run_bg(self, work, done, msg):
+    def run_bg(self, work, done, msg, failed=None):
         self.busy = True
         self.status.set(msg)
         self._set_buttons(False)
@@ -1165,7 +1241,9 @@ class App(ctk.CTk):
         def finish(res, err):
             self.busy = False
             self._set_buttons(True)
-            if err:
+            if err and failed:
+                failed(err)
+            elif err:
                 self.status.set(f"Lỗi: {err}")
                 messagebox.showerror(APP_NAME, str(err))
             else:
