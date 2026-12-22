@@ -191,10 +191,12 @@ def check_take(wav, text):
 
 
 def apply_dictionary(text, entries):
-    """Thay từ theo từ điển cách đọc (không phân biệt hoa thường, khớp nguyên từ)."""
+    """Thay từ theo từ điển cách đọc (khớp nguyên từ, không phân biệt hoa thường).
+    Mục viết toàn chữ hoa chỉ khớp chữ hoa, để "AI" không đụng vào "ai" trong "đừng nói với ai"."""
     for src, dst in entries:
         if src:
-            text = re.sub(r"(?<!\w)" + re.escape(src) + r"(?!\w)", dst, text, flags=re.IGNORECASE)
+            text = re.sub(r"(?<!\w)" + re.escape(src) + r"(?!\w)", lambda _m, d=dst: d, text,
+                          flags=0 if src.isupper() else re.IGNORECASE)
     return text
 
 
@@ -897,7 +899,7 @@ class App(ctk.CTk):
         root = self.pages["dict"]
         ctk.CTkLabel(root, justify="left", anchor="w", text_color=C["soft"], font=self.font(13), text=(
             "Từ nào tool đọc sai thì thêm vào đây, mỗi dòng một từ theo dạng:  chữ gốc => cách đọc\n"
-            "Tool sẽ tự thay trước khi đọc (không đổi văn bản của bạn).")).pack(anchor="w")
+            "Tool sẽ tự thay trước khi đọc (không đổi văn bản của bạn). Mục viết HOA (như AI) chỉ thay chữ viết HOA.")).pack(anchor="w")
         ctk.CTkLabel(root, justify="left", anchor="w", text_color=C["muted"], font=ctk.CTkFont("Consolas", 12), text=(
             "Ví dụ:  AI => ây ai   ·   YouTube => diu túp   ·   TP.HCM => thành phố Hồ Chí Minh   ·   k => nghìn"
         )).pack(anchor="w", pady=(4, 10))
