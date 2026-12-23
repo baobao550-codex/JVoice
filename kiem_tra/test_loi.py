@@ -5,6 +5,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
 
@@ -113,6 +114,26 @@ class Tags(unittest.TestCase):
         self.assertLess(out["noi_nho"].std(), wav.std() * 0.6)
         self.assertGreater(out["nhan_manh"].std(), wav.std() * 1.2)
         self.assertIs(bc.apply_style(wav, (), None), wav)
+
+
+class Effects(unittest.TestCase):
+    LIST = [{"file": "ho_gam", "the": "hổ gầm", "goi_khac": ["cọp gầm", "tiger roar"], "nhom": "Con vật"},
+            {"file": "mua", "the": "mưa rơi", "goi_khac": ["mưa"], "nhom": "Thiên nhiên"}]
+
+    def test_lookup(self):
+        with mock.patch.object(bc, "_EFFECT_INDEX", bc._index_effects(self.LIST)):
+            for t in ("hổ gầm", " Hổ Gầm ", "tiếng hổ gầm", "ho gam", "cọp gầm", "tiger roar"):
+                self.assertEqual(bc.parse_tags(f"[{t}] Chạy đi!"), ([bc.Sfx("am_thanh/ho_gam"), bc.Say("Chạy đi!", ())], []), t)
+            self.assertEqual(bc.parse_tags("Trời (mưa) to.")[0], [bc.Say("Trời (mưa) to.", ())])  # ngoặc tròn là lời văn
+            self.assertEqual(bc.parse_tags("[hổ gầm, dừng 2 giây]")[0], [bc.Sfx("am_thanh/ho_gam"), 2.0])
+        self.assertEqual(bc.parse_tags("[hổ bay] Chạy.")[1], ["[hổ bay]"])
+
+    def test_every_effect_plays(self):
+        for e in bc.EFFECTS:
+            for name in [e["the"], *e["goi_khac"]]:
+                self.assertEqual(bc.parse_tags(f"[{name}]")[0], [bc.Sfx("am_thanh/" + e["file"])], name)
+            wav = bc.load_sound("am_thanh/" + e["file"])
+            self.assertTrue(SR * 0.05 < len(wav) < SR * 6 and wav.ndim == 1, e["the"])
 
 
 class Srt(unittest.TestCase):

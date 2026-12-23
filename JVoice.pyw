@@ -28,7 +28,7 @@ from tkinter import filedialog, messagebox
 
 import customtkinter as ctk
 
-from jvoice_bieu_cam import (MENU as TAG_MENU, SOUND_RE, TAG_RE, Say, Sfx, apply_style, has_style, load_sound,
+from jvoice_bieu_cam import (EFFECT_MENU, MENU as TAG_MENU, SOUND_RE, TAG_RE, Say, Sfx, apply_style, has_style, load_sound,
                               merge_styles, parse_tags)
 from jvoice_loi import Player, Sessions, clean_markup, fix_numbers, make_srt, write_json
 
@@ -1226,11 +1226,20 @@ class App(ctk.CTk):
         style = dict(tearoff=0, bg=C["side"], fg=C["soft"], activebackground=C["nav_on"], activeforeground="white",
                      bd=0, font=(FONT, 11))
         menu = tk.Menu(self, **style)
-        for group, tags in TAG_MENU:
-            sub = tk.Menu(menu, **style)
-            for t in tags:
-                sub.add_command(label=f"[{t}]", command=lambda t=t: self.insert_tag(t))
-            menu.add_cascade(label=group, menu=sub)
+
+        def add_groups(parent, groups):
+            for group, tags in groups:
+                sub = tk.Menu(parent, **style)
+                for t in tags:
+                    sub.add_command(label=f"[{t}]", command=lambda t=t: self.insert_tag(t))
+                parent.add_cascade(label=group, menu=sub)
+
+        add_groups(menu, TAG_MENU)
+        if EFFECT_MENU:
+            effects = tk.Menu(menu, **style)
+            add_groups(effects, EFFECT_MENU)
+            menu.add_separator()
+            menu.add_cascade(label="Hiệu ứng âm thanh", menu=effects)
         menu.tk_popup(self.tag_btn.winfo_rootx(), self.tag_btn.winfo_rooty() + self.tag_btn.winfo_height())
 
     def insert_tag(self, name):

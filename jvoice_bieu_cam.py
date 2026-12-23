@@ -4,8 +4,10 @@
 Engine chỉ tự tạo được 3 âm: [cười], [thở dài], [hắng giọng]; thẻ khác nó đọc thành chữ. JVoice quy mọi thẻ về:
 - ENGINE: một trong 3 âm đó, bằng chính giọng đang đọc;
 - ÂM THU SẴN: phát file trong am_mieng/ (ho, hắt hơi, ngáp, cười lớn...), nguồn ghi ở am_mieng/NGUON.md;
+- HIỆU ỨNG: tiếng động như [hổ gầm], [máy khoan], phát file trong am_thanh/, danh sách ở am_thanh/danh_sach.json;
 - SẮC THÁI: đọc bình thường rồi xử lý âm thanh (thì thầm, trầm, chậm, run...), có tác dụng tới hết câu;
 - KHOẢNG LẶNG; hoặc bỏ qua nếu không hiểu."""
+import json
 import os
 import re
 import unicodedata
@@ -13,12 +15,13 @@ from collections import namedtuple
 
 SAMPLE_RATE = 48000
 SOUNDS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "am_mieng")
+EFFECTS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "am_thanh")
 
 TAG_RE = re.compile(r"\[[^\[\]\n]{1,60}\]|\([^()\n]{1,40}\)")
 SOUND_RE = re.compile(r"\[(?:cười|thở dài|hắng giọng)\]")  # thẻ gửi thẳng cho engine
 
 Say = namedtuple("Say", "text styles")  # chữ để đọc + các sắc thái
-Sfx = namedtuple("Sfx", "name")         # âm thu sẵn
+Sfx = namedtuple("Sfx", "name")         # âm thu sẵn; tên có "/" là hiệu ứng trong am_thanh/
 _Engine = namedtuple("_Engine", "tag")
 _Style = namedtuple("_Style", "name")
 _SILENT = object()  # hiểu thẻ nhưng cố ý không tạo âm
@@ -109,6 +112,18 @@ _TAGS = [
     ([_Style("thuong")], _V + r"(?:bình thường|thường|tự nhiên)" + _E + r"|normal(?: voice)?|neutral"),
 ]
 
+
+
+def _load_effects():
+    """Đọc am_thanh/danh_sach.json: [{file, the, goi_khac, nhom}]. Thiếu hoặc hỏng file thì coi như chưa có hiệu ứng nào."""
+    try:
+        with open(os.path.join(EFFECTS_DIR, "danh_sach.json"), encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return []
+
+
+EFFECTS = _load_effects()
 _NUMBERS = {"nửa": 0.5, "một": 1, "hai": 2, "vài": 2, "ba": 3, "bốn": 4, "năm": 5}
 _PAUSE = r"(?:tạm )?(?:ngừng|ngưng|dừng|nghỉ|ngắt)(?: nghỉ)?|(?:khoảng |im )?lặng|pause[sd]?|silence|beat"
 _PAUSE_HOW = (r"(?: (?:lại|đi|giọng|nửa|một|hai|vài|ba|bốn|năm|nhịp|chút|lát|lúc|hơi|giây|s|sec|seconds?|ngắn|dài|lâu|rất|nhẹ|"
@@ -125,12 +140,27 @@ MENU = [
 ]
 
 
+# Hiệu ứng cho nút "Chèn thẻ", chia theo nhóm như trong danh_sach.json
+EFFECT_MENU = [(g, [e["the"] for e in EFFECTS if e["nhom"] == g]) for g in dict.fromkeys(e["nhom"] for e in EFFECTS)]
+
+
 # ----------------------------------------------------------------- hiểu thẻ
 def _plain(t):
     t = unicodedata.normalize("NFD", t.lower().replace("đ", "d"))
     return "".join(c for c in t if unicodedata.category(c) != "Mn")
 
 
+def _index_effects(effects):
+    """Tên thẻ -> hiệu ứng, gồm cả cách gọi khác và cách gõ không dấu. Trùng nhau thì tên chính, rồi mục đứng trước được ưu tiên."""
+    names = [(e["the"], e) for e in effects] + [(a, e) for e in effects for a in e.get("goi_khac", [])]
+    out = {}
+    for form in (str, _plain):
+        for name, e in names:
+            out.setdefault(form(name), [Sfx("am_thanh/" + e["file"])])
+    return out
+
+
+_EFFECT_INDEX = _index_effects(EFFECTS)
 _COMPILED = [(fx, re.compile(p), re.compile(_plain(p))) for fx, p in _TAGS]
 _PAUSE_RE = re.compile(f"(?:short |long )?(?:{_PAUSE}){_PAUSE_HOW}")
 _PAUSE_PLAIN_RE = re.compile(_plain(_PAUSE_RE.pattern))
@@ -165,7 +195,9 @@ def _resolve_tag(tag):
             if exact.fullmatch(n) or (n.isascii() and plain.fullmatch(n)):
                 return effects
         sec = _pause_seconds(n)
-        return None if sec is None else [sec]
+        if sec is not None:
+            return [sec]
+        return _EFFECT_INDEX.get(n) or _EFFECT_INDEX.get(re.sub(r"^(?:tiếng|tieng|âm thanh|am thanh) ", "", n))
 
     found = one(name)
     if found is None:  # thẻ ghép: [cười trừ, ngừng một nhịp]
@@ -176,6 +208,10 @@ def _resolve_tag(tag):
     return [e for e in found if e is not _SILENT]
 
 
+def _is_effect(e):
+    return isinstance(e, Sfx) and "/" in e.name
+
+
 def has_style(text):
     """Trong đoạn này có thẻ sắc thái (thẻ tác dụng lên chữ đi sau nó) không."""
     return any(isinstance(e, _Style) for m in TAG_RE.finditer(text) for e in _resolve_tag(m.group()) or [])
@@ -183,7 +219,7 @@ def has_style(text):
 
 def parse_tags(text):
     """Tách văn bản theo thẻ. Trả về (phần, thẻ bỏ qua); mỗi phần là Say, Sfx hoặc số giây lặng.
-    Thẻ [ngoặc vuông] không hiểu thì không đọc lên; (ngoặc tròn) lạ hoặc chỉ sắc thái, và số như [1] thì giữ nguyên là văn bản."""
+    Thẻ [ngoặc vuông] không hiểu thì không đọc lên; (ngoặc tròn) lạ, chỉ sắc thái hoặc hiệu ứng, và số như [1] thì giữ nguyên là văn bản."""
     parts, skipped, pos = [], [], 0
     buf, styles = "", ()
 
@@ -211,8 +247,8 @@ def parse_tags(text):
     for m in TAG_RE.finditer(text):
         tag = m.group()
         effects = _resolve_tag(tag)
-        if tag[0] == "(" and (effects is None or any(isinstance(e, _Style) for e in effects)):
-            continue  # "(buồn)", "(chậm)" trong ngoặc tròn thường là lời văn thật
+        if tag[0] == "(" and (effects is None or any(isinstance(e, _Style) or _is_effect(e) for e in effects)):
+            continue  # "(buồn)", "(mưa)" trong ngoặc tròn thường là lời văn thật
         if effects is None and not re.search(r"[^\W\d_]", tag):
             continue
         add(text[pos:m.start()] + " ")
@@ -243,7 +279,8 @@ def load_sound(name):
     """Âm thu sẵn (float32, 48 kHz)."""
     if name not in _cache:
         import soundfile as sf
-        _cache[name] = sf.read(os.path.join(SOUNDS_DIR, name + ".flac"), dtype="float32")[0]
+        path = os.path.join(EFFECTS_DIR, name.split("/")[1] + ".ogg") if "/" in name else os.path.join(SOUNDS_DIR, name + ".flac")
+        _cache[name] = sf.read(path, dtype="float32")[0]
     return _cache[name]
 
 
