@@ -28,8 +28,8 @@ from tkinter import filedialog, messagebox
 
 import customtkinter as ctk
 
-from jvoice_bieu_cam import (MENU as TAG_MENU, SOUND_RE, TAG_RE, Say, Sfx, apply_style, has_style, load_sound,
-                              merge_styles, parse_tags)
+from jvoice_bieu_cam import (EFFECT_MENU, MENU as TAG_MENU, SOUND_RE, TAG_RE, Say, Sfx, apply_style, has_style,
+                              merge_styles, parse_tags, render_sound)
 from jvoice_loi import Player, Sessions, clean_markup, fix_numbers, make_srt, write_json
 
 APP_NAME = "JVoice"
@@ -308,7 +308,7 @@ def take_key(text, words, voice, temp):
     """Hai câu cùng khóa thì đọc ra như nhau, nên dùng lại được bản đã đọc."""
     def one(p):
         if isinstance(p, Sfx):
-            return f"<{p.name}>"
+            return f"<{p.name}>" if p.sec is None and p.times == 1 else f"<{p.name} {p.sec}s x{p.times}>"
         if isinstance(p, tuple):
             return (f"<{'+'.join(p[2])}>" if p[2] else "") + p[1]
         return f"<{p}>"
@@ -409,7 +409,7 @@ class Engine:
             if stop is not None and stop.is_set():
                 raise Stopped
             if isinstance(part, Sfx):
-                wav = load_sound(part.name)
+                wav = render_sound(part)
             elif isinstance(part, tuple):
                 shown, spoken, styles = part
                 temp = min(1.0, max(0.3, temperature + merge_styles(styles)["temp"]))
@@ -1016,7 +1016,8 @@ class App(ctk.CTk):
         self.check(sbox, "Mỗi đoạn thành một file riêng", self.split_files).pack(anchor="w", padx=16, pady=(0, 14))
 
         ctk.CTkLabel(right, justify="left", text_color="#5c6479", font=self.font(11), text=(
-            "Bấm \"Chèn thẻ\" để thêm cười, ho, thì thầm, giọng\nbuồn, khoảng nghỉ... vào chỗ con trỏ.\n"
+            "Bấm \"Chèn thẻ\" để thêm cười, ho, thì thầm, giọng\nbuồn, hiệu ứng âm thanh... vào chỗ con trỏ.\n"
+            "Thêm số: [hổ gầm - 2 giây/ 3 lần].\n"
             "Đọc lỗi/lặp chữ thì giảm Biểu cảm."
         )).pack(anchor="w", padx=4, pady=10)
 
@@ -1226,11 +1227,20 @@ class App(ctk.CTk):
         style = dict(tearoff=0, bg=C["side"], fg=C["soft"], activebackground=C["nav_on"], activeforeground="white",
                      bd=0, font=(FONT, 11))
         menu = tk.Menu(self, **style)
-        for group, tags in TAG_MENU:
-            sub = tk.Menu(menu, **style)
-            for t in tags:
-                sub.add_command(label=f"[{t}]", command=lambda t=t: self.insert_tag(t))
-            menu.add_cascade(label=group, menu=sub)
+
+        def add_groups(parent, groups):
+            for group, tags in groups:
+                sub = tk.Menu(parent, **style)
+                for t in tags:
+                    sub.add_command(label=f"[{t}]", command=lambda t=t: self.insert_tag(t))
+                parent.add_cascade(label=group, menu=sub)
+
+        add_groups(menu, TAG_MENU)
+        if EFFECT_MENU:
+            effects = tk.Menu(menu, **style)
+            add_groups(effects, EFFECT_MENU)
+            menu.add_separator()
+            menu.add_cascade(label="Hiệu ứng âm thanh", menu=effects)
         menu.tk_popup(self.tag_btn.winfo_rootx(), self.tag_btn.winfo_rooty() + self.tag_btn.winfo_height())
 
     def insert_tag(self, name):

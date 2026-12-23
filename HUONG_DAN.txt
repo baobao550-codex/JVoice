@@ -13,6 +13,8 @@ JVOICE - mien phi, chay offline tren may
 
 THE BIEU CAM: bam nut "Chen the" tren o van ban, hoac tu go, vd [bật cười], [ho nhẹ], [thì thầm],
 [giọng trầm], [buồn bã], [ngừng hai nhịp], [whispers]. The sac thai co tac dung toi het cau.
+Hieu ung am thanh: [hổ gầm], [chó sủa], [máy khoan]... (menu Chen the > Hieu ung am thanh).
+Chinh do dai, so lan: [hổ gầm - 2 giây], [hổ gầm - 2 lần], [hổ gầm - 2 giây/ 3 lần], [khoảng lặng - 5 giây].
 [cười khẽ] duoc bo qua. The la khong duoc doc len, JVoice se bao ten the da bo qua.
 
 CAP NHAT: khi GitHub (github.com/baobao550-codex/JVoice) co ban moi, o cot ben trai JVoice
