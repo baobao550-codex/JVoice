@@ -9,6 +9,17 @@ Chuyển văn bản tiếng Việt thành giọng nói. Miễn phí, chạy offl
 
 `JVoice.exe` chỉ là trình mở nhỏ (không chứa Python), cần nằm cùng thư mục với các file còn lại. `MO_TOOL.bat` vẫn dùng được thay thế.
 
+## Có gì trong bản 2.0
+- **Đọc nhiều câu song song** (số câu = nửa số luồng CPU, tối đa 8), âm thanh giống hệt cách đọc tuần tự.
+- **Nút DỪNG**, và chỉ đọc lại những câu đã đổi khi bấm CHUYỂN ĐỔI lần nữa.
+- **Nghe ngay trong app**: tạm dừng, bấm lên sóng âm để tua, tô câu đang đọc, nghe liền từ một câu bất kỳ.
+- **Phụ đề `.srt`** đúng thời gian từng câu, xuất cạnh file âm thanh.
+- **Khoảng nghỉ** giữa câu, giữa đoạn và **cân âm lượng** về -14 LUFS.
+- **Bài gần đây**: giữ 10 bài trong `%APPDATA%\MyVoiceTool\bai_gan_day`, mở lại để sửa từng câu. Văn bản đang gõ cũng tự lưu.
+- Tự bỏ ký hiệu `**`, `#`, gạch đầu dòng, emoji khi dán từ web; đọc đúng `50k`, `$500`, `1.5 tỷ`.
+
+Phần lõi nằm ở `jvoice_loi.py`. Kiểm tra: `python -m unittest discover kiem_tra` (không cần tải model).
+
 ## Thẻ biểu cảm
 - Có âm thật: `[cười]` (cả `[cười nhẹ]`, `[cười lớn]`...), `[thở dài]`, `[hắng giọng]`. Engine chỉ có một kiểu cho mỗi âm nên các biến thể nghe như nhau.
 - Khoảng lặng thật: `[ngừng một nhịp]`, `[nghỉ ngắn]`, `[nghỉ dài]`, `[dừng 2 giây]`, `[hít sâu]`...

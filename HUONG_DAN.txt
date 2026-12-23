@@ -7,6 +7,10 @@ JVOICE - mien phi, chay offline tren may
 4. Trang "Giong cua toi": chon file ghi am, chon doan 3-8 giay noi ro nhat, dat ten, bam TAO GIONG.
    Giong moi co dau sao (*) trong danh sach giong.
 
+5. Nut DUNG dung giua chung, cac cau da doc duoc giu lai; bam CHUYEN DOI de doc tiep.
+6. Trang "Bai gan day": mo lai 10 bai gan nhat de nghe, sua tung cau, xuat lai file.
+7. File .srt (phu de) nam canh file mp3. Tat o phan Cai dat neu khong can.
+
 THE BIEU CAM: [cười], [cười nhẹ], [thở dài], [hắng giọng] tao am that;
 [ngừng một nhịp], [nghỉ dài], [dừng 2 giây] tao khoang lang that.
 [cười khẽ] duoc bo qua, khong co tieng cuoi.
