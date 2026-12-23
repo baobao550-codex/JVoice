@@ -21,10 +21,18 @@ Chuyển văn bản tiếng Việt thành giọng nói. Miễn phí, chạy offl
 Phần lõi nằm ở `jvoice_loi.py`. Kiểm tra: `python -m unittest discover kiem_tra` (không cần tải model).
 
 ## Thẻ biểu cảm
-- Có âm thật: `[cười]` (cả `[cười nhẹ]`, `[cười lớn]`...), `[thở dài]`, `[hắng giọng]`. Engine chỉ có một kiểu cho mỗi âm nên các biến thể nghe như nhau.
-- Khoảng lặng thật: `[ngừng một nhịp]`, `[nghỉ ngắn]`, `[nghỉ dài]`, `[dừng 2 giây]`, `[hít sâu]`...
+Bấm **Chèn thẻ** trên ô văn bản, hoặc tự gõ. Hiểu cả tiếng Việt, tiếng Việt không dấu và tiếng Anh (`[laughs]`, `[whispers]`, `[long pause]`...).
+
+- **Tiếng cười:** `[cười]`, `[bật cười]`, `[cười lớn]`, `[cười khúc khích]`, `[cười trừ]`, `[cười gượng]`, `[cười mỉm]`
+- **Hơi thở, cảm xúc:** `[hít sâu]`, `[thở dài]`, `[thở phào]`, `[nghẹn giọng]`, `[run giọng]`, `[nức nở]`, `[ngậm ngùi]`, `[thút thít]`
+- **Âm miệng:** `[hắng giọng]`, `[tặc lưỡi]`, `[chép miệng]`, `[ho nhẹ]`, `[hắt hơi]`, `[ngáp]`, `[nuốt nước bọt]`, `[há hốc]`
+- **Sắc thái giọng:** `[thì thầm]`, `[nói nhỏ]`, `[giọng trầm]`, `[giọng ấm áp]`, `[nói chậm lại]`, `[nói nhanh hơn]`, `[hào hứng]`, `[ngạc nhiên]`, `[mỉa mai]`, `[nghiêm túc]`, `[buồn bã]`, `[dịu dàng]`, `[nhấn mạnh]`
+- **Nhịp ngắt:** `[tạm dừng]`, `[ngừng hai nhịp]`, `[lặng đi một giây]`, `[nghỉ dài]`, `[dừng 2 giây]`
+
+Cách làm: `[cười]`, `[thở dài]`, `[hắng giọng]` do engine tạo bằng chính giọng đang đọc. Các âm khác là file thu sẵn giọng nam trong `am_mieng/` (CC0, xem `am_mieng/NGUON.md`), nên không phải giọng đang đọc. Sắc thái là xử lý âm thanh sau khi đọc (tốc độ, cao độ, âm lượng, độ rung), có tác dụng tới hết câu; đặt thẻ ở đầu câu là tốt nhất. Đổi thông số ở `STYLES` trong `jvoice_bieu_cam.py`.
+
 - `[cười khẽ]`: cố ý không tạo tiếng cười và không đọc lên.
-- Thẻ `[...]` khác (vd `[thì thầm]`) không được đọc lên; JVoice báo tên các thẻ đã bỏ qua.
+- Thẻ `[...]` lạ không được đọc lên; JVoice báo tên các thẻ đã bỏ qua.
 
 ## Cập nhật
 Khi chạy, JVoice so `VERSION` trên máy với `VERSION` ở nhánh `main` (lúc mở và mỗi 3 giờ). Có bản mới thì hiện nút **Cập nhật lên vX** ở cột trái. Bấm nút: tải bản mới, chép đè các file đã đổi (không đụng `.venv`), rồi mở lại qua `khoi_dong.pyw --sau-cap-nhat`. Nếu `requirements.txt` đổi, `khoi_dong.pyw` cài lại thư viện trước khi mở JVoice (lúc JVoice đã đóng, để không bị khóa file).
