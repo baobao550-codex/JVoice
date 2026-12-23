@@ -34,6 +34,28 @@ Cách làm: `[cười]`, `[thở dài]`, `[hắng giọng]` do engine tạo bằ
 - `[cười khẽ]`: cố ý không tạo tiếng cười và không đọc lên.
 - Thẻ `[...]` lạ không được đọc lên; JVoice báo tên các thẻ đã bỏ qua.
 
+## Hiệu ứng âm thanh
+99 âm thu sẵn, chèn qua **Chèn thẻ → Hiệu ứng âm thanh** hoặc tự gõ. Âm phát tại chỗ đặt thẻ, xen giữa lời đọc (không phát chồng lên giọng).
+
+- **Con vật:** `[hổ gầm]`, `[sư tử gầm]`, `[chó sủa]`, `[chó gầm gừ]`, `[sói hú]`, `[mèo kêu]`, `[gà gáy]`, `[gà cục tác]`, `[bò kêu]`, `[heo kêu]`, `[dê kêu]`, `[ngựa hí]`, `[ngựa phi]`, `[voi rống]`, `[khỉ kêu]`, `[chim hót]`, `[quạ kêu]`, `[cú kêu]`, `[ếch kêu]`, `[dế kêu]`, `[ong vo ve]`, `[muỗi vo ve]`, `[rắn rít]`
+- **Thiên nhiên:** `[mưa rơi]`, `[mưa to]`, `[sấm sét]`, `[gió thổi]`, `[gió hú]`, `[sóng biển]`, `[suối chảy]`, `[lửa cháy]`, `[nước nhỏ giọt]`, `[rơi xuống nước]`, `[bong bóng nước]`
+- **Con người, đám đông:** `[đoàn người reo hò]`, `[vỗ tay]`, `[đám đông ồn ào]`, `[đám đông la ó]`, `[khán giả cười]`, `[em bé khóc]`, `[em bé cười]`, `[trẻ con chơi đùa]`, `[tiếng la hét]`, `[tiếng bước chân]`, `[chạy bộ]`, `[nhịp tim]`, `[tiếng ngáy]`, `[huýt sáo]`, `[ợ hơi]`, `[đánh rắm]`, `[búng tay]`, `[nhai rột rột]`
+- **Trong nhà:** `[gõ cửa]`, `[chuông cửa]`, `[đóng sầm cửa]`, `[cửa cọt kẹt]`, `[chùm chìa khóa]`, `[đồng hồ tích tắc]`, `[chuông báo thức]`, `[điện thoại reo]`, `[tin nhắn đến]`, `[gõ bàn phím]`, `[nhấp chuột]`, `[chụp ảnh]`, `[kính vỡ]`, `[rót nước]`, `[xả bồn cầu]`, `[chiên xào]`, `[xé giấy]`, `[lật sách]`, `[tiền xu rơi]`, `[máy tính tiền]`
+- **Xe cộ, máy móc:** `[còi xe]`, `[nổ máy xe]`, `[xe chạy qua]`, `[phanh gấp]`, `[đâm xe]`, `[xe máy]`, `[còi cảnh sát]`, `[xe cứu thương]`, `[trực thăng]`, `[máy bay]`, `[tàu hỏa]`, `[máy khoan]`, `[cưa máy]`, `[búa đóng đinh]`
+- **Hành động, hiệu ứng phim:** `[tiếng súng]`, `[nổ lớn]`, `[pháo hoa]`, `[cú đấm]`, `[cú tát]`, `[kiếm va chạm]`, `[vèo]`, `[ting đúng rồi]`, `[tè sai rồi]`, `[trống dồn]`, `[kèn thất bại]`, `[chuông chùa]`, `[phép thuật]`
+
+Chỉnh độ dài và số lần (dùng được cho cả âm thu sẵn như `[ho]`, `[cười lớn]`):
+
+| Gõ | Kết quả |
+|---|---|
+| `[hổ gầm]` | nguyên bản |
+| `[hổ gầm - 2 giây]` | đúng 2 giây: dài quá thì cắt, ngắn quá thì lặp cho đủ |
+| `[hổ gầm - 2 lần]` | phát 2 lần, cách nhau 0,2 giây |
+| `[hổ gầm - 2 giây - 3 lần]` | 3 lần, mỗi lần 2 giây |
+| `[khoảng lặng - 5 giây]` | im lặng 5 giây |
+
+Tối đa 60 giây và 20 lần mỗi thẻ. Âm nằm trong `am_thanh/` (CC0, xem `am_thanh/NGUON.md`); thêm âm mới bằng file `.ogg` đơn kênh 48 kHz và một dòng trong `am_thanh/danh_sach.json` (`noi: true` nếu là tiếng kéo dài, để nối liền khi cần dài hơn bản gốc).
+
 ## Cập nhật
 Khi chạy, JVoice so `VERSION` trên máy với `VERSION` ở nhánh `main` (lúc mở và mỗi 3 giờ). Có bản mới thì hiện nút **Cập nhật lên vX** ở cột trái. Bấm nút: tải bản mới, chép đè các file đã đổi (không đụng `.venv`), rồi mở lại qua `khoi_dong.pyw --sau-cap-nhat`. Nếu `requirements.txt` đổi, `khoi_dong.pyw` cài lại thư viện trước khi mở JVoice (lúc JVoice đã đóng, để không bị khóa file).
 

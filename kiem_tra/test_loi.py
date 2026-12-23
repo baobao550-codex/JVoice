@@ -128,6 +128,35 @@ class Effects(unittest.TestCase):
             self.assertEqual(bc.parse_tags("[hổ gầm, dừng 2 giây]")[0], [bc.Sfx("am_thanh/ho_gam"), 2.0])
         self.assertEqual(bc.parse_tags("[hổ bay] Chạy.")[1], ["[hổ bay]"])
 
+    def test_amount(self):
+        tiger = lambda sec=None, times=1: [bc.Sfx("am_thanh/ho_gam", sec, times)]
+        with mock.patch.object(bc, "_EFFECT_INDEX", bc._index_effects(self.LIST)):
+            for t, want in {"hổ gầm - 2 giây": tiger(2), "hổ gầm - 2 lần": tiger(times=2), " hổ gầm-1,5 giây": tiger(1.5),
+                            "hổ gầm – hai lần": tiger(times=2), "ho gam - 2 giay": tiger(2), "hổ gầm 3s": tiger(3),
+                            "hổ gầm x3": tiger(times=3), "hổ gầm - 2 giây - 3 lần": tiger(2, 3), "hổ gầm - 3 lần - 2 giây": tiger(2, 3),
+                            "hổ gầm - 999 giây": tiger(60), "khoảng lặng - 5 giây": [5.0], "khoảng lặng 5 giây": [5.0],
+                            "khoảng lặng - mười giây": [10], "khoang lang - 5 giay": [5.0], "im lặng: 1,5 giây": [1.5],
+                            "hổ gầm - 1,5 giây, mưa - 3 giây": tiger(1.5) + [bc.Sfx("am_thanh/mua", 3)],
+                            "ho - 2 lần": [bc.Sfx("ho", None, 2)]}.items():
+                self.assertEqual(bc.parse_tags(f"[{t}]"), (want, []), t)
+            self.assertEqual(bc.parse_tags("[cười - 2 lần]")[0], bc.parse_tags("[cười] [cười]")[0])
+            self.assertEqual(bc.parse_tags("[rồng - 2 giây] A")[1], ["[rồng - 2 giây]"])
+            self.assertNotEqual(app.take_key("[hổ gầm - 2 giây]", (), "x", .6), app.take_key("[hổ gầm]", (), "x", .6))
+
+    def test_length(self):
+        wav = np.sin(np.arange(SR * 3) * 0.05).astype(np.float32) * 0.5
+        with mock.patch.dict(bc._cache, {"am_thanh/ho_gam": wav, "am_thanh/mua": wav}), mock.patch.object(bc, "_LOOPED", {"am_thanh/mua"}):
+            for name in ("ho_gam", "mua"):
+                for sec, times, want in ((2, 1, 2), (7.5, 1, 7.5), (None, 2, 6.2), (2, 3, 6.4), (3, 1, 3)):
+                    y = bc.render_sound(bc.Sfx("am_thanh/" + name, sec, times))
+                    self.assertAlmostEqual(len(y) / SR, want, places=3)
+                    self.assertTrue(np.isfinite(y).all() and abs(y).max() < 1)
+            quiet = lambda y: min(np.sqrt((y[i:i + 2400] ** 2).mean()) for i in range(0, SR * 7, 2400))
+            self.assertGreater(quiet(bc.render_sound(bc.Sfx("am_thanh/mua", 7.5))), 0.2)  # nối liền, không hở
+            self.assertEqual(quiet(bc.render_sound(bc.Sfx("am_thanh/ho_gam", 7.5))), 0)
+        late = np.concatenate([np.full(SR * 2, 0.01, np.float32), np.full(SR, 0.5, np.float32)])  # tiếng chính nằm ở cuối
+        self.assertGreater(bc.fit_sound(late, 1).max(), 0.4)
+
     def test_every_effect_plays(self):
         for e in bc.EFFECTS:
             for name in [e["the"], *e["goi_khac"]]:

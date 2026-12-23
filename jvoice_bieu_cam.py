@@ -21,7 +21,8 @@ TAG_RE = re.compile(r"\[[^\[\]\n]{1,60}\]|\([^()\n]{1,40}\)")
 SOUND_RE = re.compile(r"\[(?:cười|thở dài|hắng giọng)\]")  # thẻ gửi thẳng cho engine
 
 Say = namedtuple("Say", "text styles")  # chữ để đọc + các sắc thái
-Sfx = namedtuple("Sfx", "name")         # âm thu sẵn; tên có "/" là hiệu ứng trong am_thanh/
+# âm thu sẵn; tên có "/" là hiệu ứng trong am_thanh/. sec: độ dài mỗi lần (None = nguyên bản), times: số lần
+Sfx = namedtuple("Sfx", "name sec times", defaults=(None, 1))
 _Engine = namedtuple("_Engine", "tag")
 _Style = namedtuple("_Style", "name")
 _SILENT = object()  # hiểu thẻ nhưng cố ý không tạo âm
@@ -115,7 +116,7 @@ _TAGS = [
 
 
 def _load_effects():
-    """Đọc am_thanh/danh_sach.json: [{file, the, goi_khac, nhom}]. Thiếu hoặc hỏng file thì coi như chưa có hiệu ứng nào."""
+    """Đọc am_thanh/danh_sach.json: [{file, the, goi_khac, nhom, noi}]. Thiếu hoặc hỏng file thì coi như chưa có hiệu ứng nào."""
     try:
         with open(os.path.join(EFFECTS_DIR, "danh_sach.json"), encoding="utf-8") as f:
             return json.load(f)
@@ -124,7 +125,8 @@ def _load_effects():
 
 
 EFFECTS = _load_effects()
-_NUMBERS = {"nửa": 0.5, "một": 1, "hai": 2, "vài": 2, "ba": 3, "bốn": 4, "năm": 5}
+_NUMBERS = {"nửa": 0.5, "một": 1, "hai": 2, "vài": 2, "ba": 3, "bốn": 4, "năm": 5, "sáu": 6, "bảy": 7, "tám": 8, "chín": 9, "mười": 10}
+MAX_SEC, MAX_TIMES = 60.0, 20
 _PAUSE = r"(?:tạm )?(?:ngừng|ngưng|dừng|nghỉ|ngắt)(?: nghỉ)?|(?:khoảng |im )?lặng|pause[sd]?|silence|beat"
 _PAUSE_HOW = (r"(?: (?:lại|đi|giọng|nửa|một|hai|vài|ba|bốn|năm|nhịp|chút|lát|lúc|hơi|giây|s|sec|seconds?|ngắn|dài|lâu|rất|nhẹ|"
               r"khoảng|trong|short|long|for|\d+(?:[.,]\d+)?(?:s|giây)?))*")
@@ -136,7 +138,8 @@ MENU = [
     ("Âm miệng", ["hắng giọng", "tặc lưỡi", "chép miệng", "ho nhẹ", "hắt hơi", "ngáp", "nuốt nước bọt", "há hốc"]),
     ("Sắc thái (tới hết câu)", ["thì thầm", "nói nhỏ", "giọng trầm", "giọng ấm áp", "nói chậm lại", "nói nhanh hơn", "hào hứng",
                                 "ngạc nhiên", "mỉa mai", "nghiêm túc", "buồn bã", "dịu dàng", "nhấn mạnh"]),
-    ("Nhịp ngắt", ["tạm dừng", "ngừng một nhịp", "ngừng hai nhịp", "lặng đi một giây", "nghỉ dài", "dừng 2 giây"]),
+    ("Nhịp ngắt", ["tạm dừng", "ngừng một nhịp", "ngừng hai nhịp", "lặng đi một giây", "nghỉ dài", "khoảng lặng - 2 giây",
+                   "khoảng lặng - 5 giây"]),
 ]
 
 
@@ -168,6 +171,7 @@ _PAUSE_PLAIN_RE = re.compile(_plain(_PAUSE_RE.pattern))
 
 def _pause_seconds(name):
     """Độ dài khoảng lặng của thẻ ngừng/nghỉ, hoặc None nếu không phải thẻ đó."""
+    name = re.sub(r"\s*[-–—:]\s*", " ", name)  # [khoảng lặng - 5 giây]
     if not (_PAUSE_PLAIN_RE if name.isascii() else _PAUSE_RE).fullmatch(name):
         return None
     words = _plain(name)
@@ -175,14 +179,49 @@ def _pause_seconds(name):
     num = float(m.group().replace(",", ".")) if m else next(
         (v for k, v in _NUMBERS.items() if re.search(rf"\b{_plain(k)}\b", words)), None)
     if re.search(r"giay|\bs\b|\ds\b|sec", words):
-        return min(num or 1.0, 10.0)
+        return min(num or 1.0, MAX_SEC)
     if re.search(r"\b(dai|lau|long)\b", words):
         return 1.5
     if "nhip" in words:
-        return min(0.6 * (num or 1), 10.0)
+        return min(0.6 * (num or 1), MAX_SEC)
     if re.search(r"\b(ngan|nhe|chut|short)\b", words):
         return 0.4
-    return min(num, 10.0) if m else 0.6
+    return min(num, MAX_SEC) if m else 0.6
+
+
+# phần đuôi "- 2 giây", "- 2 lần", "x2" của thẻ; so trên chữ đã bỏ dấu
+_AMOUNT_RE = re.compile(r"(?:\s*[-–—:,]\s*|\s+)(?:(\d+(?:[.,]\d+)?|" + "|".join(_plain(k) for k in _NUMBERS)
+                        + r")\s*(giay|s|sec|seconds?|lan|times?|x)|x\s*(\d+))$")
+_NUMBERS_PLAIN = {_plain(k): v for k, v in _NUMBERS.items()}
+
+
+def _split_amount(name):
+    """"hổ gầm - 2 giây - 3 lần" -> ("hổ gầm", 2.0, 3); không ghi thì là None."""
+    sec = times = None
+    while m := _AMOUNT_RE.search(_plain(name)):  # bỏ dấu không làm đổi số ký tự nên vị trí vẫn khớp
+        num, unit = m.group(1) or m.group(3), m.group(2) or "x"
+        value = _NUMBERS_PLAIN.get(num) or float(num.replace(",", "."))
+        if unit in ("lan", "time", "times", "x"):
+            times = min(MAX_TIMES, max(1, round(value)))
+        else:
+            sec = min(MAX_SEC, max(0.1, value))
+        name = name[:m.start()]
+    return name, sec, times
+
+
+def _with_amount(effects, sec, times):
+    """Áp số giây, số lần lên âm và khoảng lặng. Âm do engine tạo chỉ lặp được, sắc thái giọng thì giữ nguyên."""
+    out = []
+    for e in effects:
+        if isinstance(e, Sfx):
+            out.append(e._replace(sec=sec, times=times or 1))
+        elif isinstance(e, _Engine):
+            out += [e] * min(times or 1, 5)
+        elif isinstance(e, (int, float)):
+            out.append(min(MAX_SEC, (sec or e) * (times or 1)))
+        else:
+            out.append(e)
+    return out
 
 
 def _resolve_tag(tag):
@@ -199,9 +238,17 @@ def _resolve_tag(tag):
             return [sec]
         return _EFFECT_INDEX.get(n) or _EFFECT_INDEX.get(re.sub(r"^(?:tiếng|tieng|âm thanh|am thanh) ", "", n))
 
-    found = one(name)
+    def one_with_amount(n):
+        found = one(n)
+        if found is None:
+            base, sec, times = _split_amount(n)
+            found = one(base) if sec or times else None
+            found = found and _with_amount(found, sec, times)
+        return found
+
+    found = one_with_amount(name)
     if found is None:  # thẻ ghép: [cười trừ, ngừng một nhịp]
-        pieces = [one(n) for n in re.split(r"\s*[,;/+]\s*|\s+(?:rồi|và|and)\s+", name) if n]
+        pieces = [one_with_amount(n) for n in re.split(r"\s*(?:,(?!\d)|[;/+])\s*|\s+(?:rồi|và|and)\s+", name) if n]
         if not pieces or None in pieces:
             return None
         found = [e for p in pieces for e in p]
@@ -282,6 +329,56 @@ def load_sound(name):
         path = os.path.join(EFFECTS_DIR, name.split("/")[1] + ".ogg") if "/" in name else os.path.join(SOUNDS_DIR, name + ".flac")
         _cache[name] = sf.read(path, dtype="float32")[0]
     return _cache[name]
+
+
+_LOOPED = {"am_thanh/" + e["file"] for e in EFFECTS if e.get("noi")}  # tiếng kéo dài (mưa, đám đông): nối liền khi cần dài hơn
+
+
+def _fade(wav, sec_in, sec_out):
+    import numpy as np
+    wav = wav.copy()
+    a, b = min(int(SAMPLE_RATE * sec_in), len(wav) // 2), min(int(SAMPLE_RATE * sec_out), len(wav) // 2)
+    if a:
+        wav[:a] *= np.sin(np.linspace(0, np.pi / 2, a, dtype=np.float32))
+    if b:
+        wav[-b:] *= np.cos(np.linspace(0, np.pi / 2, b, dtype=np.float32))
+    return wav
+
+
+def fit_sound(wav, sec, looped=False):
+    """Cho âm dài đúng sec giây: dài quá thì lấy đoạn vang nhất, ngắn quá thì lặp lại cho đủ."""
+    import numpy as np
+    n = max(1, int(SAMPLE_RATE * sec))
+    if n < len(wav):
+        power = np.cumsum(np.concatenate([[0.0], wav.astype(np.float64) ** 2]))
+        window = power[n:] - power[:-n]
+        best = int(window.argmax())
+        # ưu tiên giữ phần mở đầu; chỉ dời đi khi phần chính của tiếng nằm ở sau
+        start = 0 if window[0] >= 0.5 * window[best] else best
+        return _fade(wav[start:start + n], 0.02 if start else 0.0, min(0.3, sec * 0.2))
+    if n == len(wav):
+        return wav
+    out = np.zeros(n, dtype=np.float32)
+    lap = min(int(SAMPLE_RATE * 0.5), len(wav) // 3) if looped else -int(SAMPLE_RATE * 0.2)
+    pos = 0
+    while pos < n:
+        piece = wav if pos == 0 or not looped else _fade(wav, lap / SAMPLE_RATE, 0)
+        piece = piece[:n - pos]
+        out[pos:pos + len(piece)] += piece
+        pos += len(wav) - lap
+    return _fade(np.clip(out, -0.97, 0.97), 0.0, min(0.3, sec * 0.2))
+
+
+def render_sound(sfx):
+    """Âm của một thẻ, đã tính số giây và số lần."""
+    import numpy as np
+    wav = load_sound(sfx.name)
+    if sfx.sec:
+        wav = fit_sound(wav, sfx.sec, sfx.name in _LOOPED)
+    if sfx.times > 1:
+        gap = np.zeros(int(SAMPLE_RATE * 0.2), dtype=np.float32)
+        wav = np.concatenate([wav] + [gap, wav] * (sfx.times - 1))
+    return wav
 
 
 def merge_styles(names):
