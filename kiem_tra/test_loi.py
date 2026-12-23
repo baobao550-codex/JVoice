@@ -12,6 +12,7 @@ import numpy as np
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
+import jvoice_bieu_cam as bc  # noqa: E402
 import jvoice_loi as loi  # noqa: E402
 
 _loader = SourceFileLoader("jvoice_app", os.path.join(ROOT, "JVoice.pyw"))
@@ -59,6 +60,59 @@ class Text(unittest.TestCase):
                      "có $500 nhé": "có 500 đô la nhé", "$1.5 tỷ": "1,5 tỷ đô la", "lãi 1.5 tỷ": "lãi 1,5 tỷ",
                      "1.500 tỷ": "1.500 tỷ", "100$": "100 đô la", "1.2.3 triệu": "1.2.3 triệu"}.items():
             self.assertEqual(loi.fix_numbers(a), b)
+
+
+class Tags(unittest.TestCase):
+    # danh sách người dùng gửi: mọi thẻ đều phải có tác dụng
+    WANTED = """bật cười|cười lớn|cười khúc khích|cười trừ|cười gượng|cười mỉm|laughs|giggles|snickers|chuckles|hít sâu|
+        thở phào|nghẹn giọng|run giọng|nức nở|ngậm ngùi|thút thít|inhales deeply|exhales|sigh of relief|crying|sobs|hắng giọng|
+        tặc lưỡi|chép miệng|ho nhẹ|hắt hơi|ngáp|nuốt nước bọt|há hốc|clears throat|tutting|coughs|sneezes|yawns|gulps|gasps|
+        thì thầm|nói nhỏ|giọng trầm|nói chậm lại|nói nhanh hơn|hào hứng|ngạc nhiên|mỉa mai|nghiêm túc|buồn bã|dịu dàng|
+        nhấn mạnh|whispers|low voice|slowly|excited|surprised|sarcastic|serious|sad|gently|tạm dừng|ngừng hai nhịp|
+        lặng đi một giây|pause|long pause"""
+
+    def test_every_tag_has_effect(self):
+        plain = bc.parse_tags("Chào bạn.")[0]
+        for t in [x.strip() for x in self.WANTED.split("|")] + [t for _g, ts in bc.MENU for t in ts]:
+            parts, skipped = bc.parse_tags(f"[{t}] Chào bạn.")
+            self.assertEqual(skipped, [], t)
+            self.assertNotEqual(parts, plain, t)
+
+    def test_sound_files_exist(self):
+        for effects, *_ in bc._COMPILED:
+            for e in effects:
+                if isinstance(e, bc.Sfx):
+                    self.assertGreater(len(bc.load_sound(e.name)), SR * 0.2)
+                elif isinstance(e, bc._Style):
+                    self.assertIn(e.name, bc.STYLES)
+
+    def test_scope(self):
+        say = lambda t: [(p.text, p.styles) for p in bc.parse_tags(t)[0] if isinstance(p, bc.Say)]
+        self.assertEqual(say("[thì thầm] Đừng nói. Tôi biết."), [("Đừng nói.", ("thi_tham",)), ("Tôi biết.", ())])
+        self.assertEqual(say("[buồn bã] [nói chậm lại] Anh đi rồi."), [("Anh đi rồi.", ("buon", "cham"))])
+        self.assertEqual(say("[nhấn mạnh] không bao giờ, bỏ cuộc."), [("không bao giờ,", ("nhan_manh",)), ("bỏ cuộc.", ())])
+
+    def test_not_tags(self):
+        self.assertEqual(bc.parse_tags("Anh ấy (buồn) nói [1] (năm 2020).")[0],
+                         [bc.Say("Anh ấy (buồn) nói [1] (năm 2020).", ())])
+        self.assertEqual(bc.parse_tags("[cuối video] A [nghỉ hưu] b")[1], ["[cuối video]", "[nghỉ hưu]"])
+        self.assertEqual(bc.parse_tags("[cười khẽ] Ừ."), ([bc.Say("Ừ.", ())], []))
+
+    def test_style_on_own_line(self):
+        self.assertEqual(app.split_sentences("Câu một dài hơn sáu mươi ký tự để không bị gộp với câu nào khác nhé.\n[thì thầm]\nCâu hai."),
+                         ["Câu một dài hơn sáu mươi ký tự để không bị gộp với câu nào khác nhé.", "[thì thầm] Câu hai."])
+
+    def test_styles_change_audio(self):
+        t = np.arange(SR * 2) / SR
+        wav = (0.2 * np.sign(np.sin(2 * np.pi * 150 * t))).astype(np.float32)
+        out = {n: bc.apply_style(wav, (n,), app.filter_audio) for n in bc.STYLES}
+        for n, y in out.items():
+            self.assertTrue(np.isfinite(y).all() and abs(y).max() < 1, n)
+            tempo = bc.merge_styles((n,))["tempo"]
+            self.assertAlmostEqual(len(y) / SR, 2 / tempo, delta=0.15, msg=n)
+        self.assertLess(out["noi_nho"].std(), wav.std() * 0.6)
+        self.assertGreater(out["nhan_manh"].std(), wav.std() * 1.2)
+        self.assertIs(bc.apply_style(wav, (), None), wav)
 
 
 class Srt(unittest.TestCase):
@@ -130,6 +184,8 @@ class Reading(unittest.TestCase):
         self.assertNotEqual(k("Chào AI"), k("Chào AI", [("AI", "ây ai")]))
         self.assertNotEqual(k("Chào"), k("Chào", temp=0.7))
         self.assertNotEqual(k("Chào [cười]"), k("Chào"))
+        self.assertNotEqual(k("[thì thầm] Chào"), k("Chào"))
+        self.assertNotEqual(k("[ho] Chào"), k("Chào"))
 
 
 class SessionStore(unittest.TestCase):
