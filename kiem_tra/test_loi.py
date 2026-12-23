@@ -1,0 +1,180 @@
+"""Kiểm tra nhanh phần lõi (không cần model). Chạy: python -m unittest discover kiem_tra"""
+import os
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
+
+import numpy as np
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+import jvoice_loi as loi  # noqa: E402
+
+_loader = SourceFileLoader("jvoice_app", os.path.join(ROOT, "JVoice.pyw"))
+app = module_from_spec(spec_from_loader("jvoice_app", _loader))
+_loader.exec_module(app)
+SR = app.SAMPLE_RATE
+
+
+def seg(text, secs, file=0, para_end=False, warn=""):
+    wav = None if secs is None else np.full(int(SR * secs), 0.1, dtype=np.float32)
+    marks = [] if secs is None else [(0.0, secs, text)]
+    return {"file": file, "para_end": para_end, "text": text, "wav": wav, "warn": warn, "marks": marks,
+            "key": ("Hải Đăng", 0.6, text), "ok": False}
+
+
+class FakeEngine(app.Engine):
+    def __init__(self, workers=4, fail_on=None):
+        super().__init__()
+        self.workers, self.fail_on, self.active, self.peak = workers, fail_on, 0, 0
+        self.guard = threading.Lock()
+
+    def speak(self, text, voice, temperature):
+        with self.guard:
+            self.active += 1
+            self.peak = max(self.peak, self.active)
+        time.sleep(0.02)
+        with self.guard:
+            self.active -= 1
+        if text == self.fail_on:
+            raise RuntimeError("hỏng")
+        return np.full(int(SR * 0.25 * app.count_syllables(text)), 0.1, dtype=np.float32)
+
+
+class Text(unittest.TestCase):
+    def test_markup(self):
+        self.assertEqual(loi.clean_markup("## Tiêu đề 🎉\n- **Ý một** nhé\n---\nxem [đây](https://a.vn/x)"),
+                         "Tiêu đề \nÝ một nhé\n\nxem đây")
+
+    def test_markup_keeps_tags_and_math(self):
+        for t in ("Anh ấy [thở dài] rồi đi.", "2 * 3 * 4 = 24", "snake_case_name", "-5 độ", "Dòng 1\n\nDòng 2"):
+            self.assertEqual(loi.clean_markup(t), t)
+
+    def test_numbers(self):
+        for a, b in {"giá 50k thôi": "giá 50 nghìn thôi", "video 4k": "video 4k", "màn 4K": "màn 4K",
+                     "có $500 nhé": "có 500 đô la nhé", "$1.5 tỷ": "1,5 tỷ đô la", "lãi 1.5 tỷ": "lãi 1,5 tỷ",
+                     "1.500 tỷ": "1.500 tỷ", "100$": "100 đô la", "1.2.3 triệu": "1.2.3 triệu"}.items():
+            self.assertEqual(loi.fix_numbers(a), b)
+
+
+class Srt(unittest.TestCase):
+    def test_times_and_speed(self):
+        s = loi.make_srt([(0, 2, "Xin chào."), (2.5, 5, "Tạm biệt.")], speed=1.25)
+        self.assertIn("1\n00:00:00,000 --> 00:00:01,600\nXin chào.\n", s)
+        self.assertIn("2\n00:00:02,000 --> 00:00:04,000\nTạm biệt.\n", s)
+
+    def test_split(self):
+        text = "Nhiều người nghĩ rằng giàu có là do may mắn, nhưng sự thật thì lại khác hẳn so với những gì họ vẫn thường tưởng tượng ra."
+        lines = loi.split_caption(text)
+        self.assertEqual(" ".join(lines), text)
+        self.assertTrue(all(len(x) <= 80 for x in lines))
+        self.assertEqual("".join(loi.split_caption("a" * 200)), "a" * 200)
+
+
+class Assemble(unittest.TestCase):
+    OPTS = {"gap_sentence": 0.5, "gap_para": 1.0}
+
+    def test_spans(self):
+        job = {"segs": [seg("a", 1), seg("b", 2, para_end=True), seg("c", 1), seg("d", None), seg("khác", 9, file=1)]}
+        wav, spans, marks = app.assemble(job, 0, self.OPTS)
+        self.assertEqual(spans, {0: (0, 1), 1: (1.5, 3.5), 2: (4.5, 5.5)})
+        self.assertEqual([m[0] for m in marks], [0, 1.5, 4.5])
+        self.assertAlmostEqual(len(wav) / SR, 5.5)
+
+    def test_loudness_and_speed(self):
+        t = np.arange(SR * 4) / SR
+        quiet = (0.06 * np.sin(2 * np.pi * 220 * t)).astype(np.float32)
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "a.wav")
+            app.save_audio(quiet, p, speed=2.0, loud=True)
+            self.assertAlmostEqual(app.audio_duration(p), 2.0, delta=0.05)
+            self.assertLess(abs(app.loudness_gain(p)), 1.0)
+            app.save_audio(np.zeros(SR, dtype=np.float32), p, loud=True)  # toàn khoảng lặng: không lỗi
+
+
+class Reading(unittest.TestCase):
+    def test_parallel_order_and_marks(self):
+        segs = [seg(f"câu số {i} đây nhé", None) for i in range(12)]
+        e = FakeEngine()
+        self.assertTrue(e.speak_many(segs, "x", 0.6, (), True, threading.Event(), lambda s: None))
+        self.assertGreater(e.peak, 1)
+        self.assertTrue(all(s["wav"] is not None and s["marks"][0][2] == s["text"] for s in segs))
+
+    def test_pause_tag_marks(self):
+        wav, _w, marks = FakeEngine().speak_tagged("Một hai [dừng 2 giây] ba bốn [cười]", "x", 0.6)
+        self.assertEqual([(m[0], m[2]) for m in marks], [(0, "Một hai"), (2.5, "ba bốn")])
+
+    def test_stop_keeps_finished(self):
+        segs, stop, seen = [seg(f"câu số {i}", None) for i in range(40)], threading.Event(), []
+
+        def progress(s):
+            seen.append(s)
+            if len(seen) == 5:
+                stop.set()
+        self.assertFalse(FakeEngine().speak_many(segs, "x", 0.6, (), True, stop, progress))
+        have = sum(s["wav"] is not None for s in segs)
+        self.assertTrue(5 <= have < 20)
+
+    def test_error_reported(self):
+        segs = [seg(f"câu số {i}", None) for i in range(10)]
+        with self.assertRaises(RuntimeError):
+            FakeEngine(fail_on="câu số 3").speak_many(segs, "x", 0.6, (), True, threading.Event(), lambda s: None)
+
+    def test_key(self):
+        k = lambda t, w=(), temp=0.6: app.take_key(t, w, "x", temp)
+        self.assertEqual(k("Chào AI"), k("Chào  AI"))
+        self.assertNotEqual(k("Chào AI"), k("Chào AI", [("AI", "ây ai")]))
+        self.assertNotEqual(k("Chào"), k("Chào", temp=0.7))
+        self.assertNotEqual(k("Chào [cười]"), k("Chào"))
+
+
+class SessionStore(unittest.TestCase):
+    def test_roundtrip_and_prune(self):
+        with tempfile.TemporaryDirectory() as d:
+            st = loi.Sessions(d)
+            job = {"id": "a", "title": "Bài", "source": "x", "voice": "Hải Đăng", "temp": 0.6, "paths": ["p.mp3"],
+                   "segs": [seg("một", 1), seg("hai", None), seg("ba", 2, warn="ngắn")]}
+            st.save(job)
+            st.save(job)  # lưu đè
+            self.assertEqual(len(os.listdir(os.path.join(d, "a"))), 2)
+            got = st.load("a")
+            self.assertIsNone(got["segs"][1]["wav"])
+            np.testing.assert_allclose(got["segs"][2]["wav"], job["segs"][2]["wav"], atol=1e-4)
+            self.assertEqual(got["segs"][0]["key"], job["segs"][0]["key"])
+            self.assertEqual(got["segs"][0]["marks"], [(0.0, 1, "một")])
+            self.assertEqual((st.list()[0]["done"], st.list()[0]["total"]), (2, 3))
+            os.makedirs(os.path.join(d, "hong"))  # thư mục hỏng thì bỏ qua
+            for i in range(12):
+                st.save({**job, "id": f"b{i:02d}"})
+            self.assertEqual([r["id"] for r in st.list()], [f"b{i:02d}" for i in range(11, 1, -1)])
+
+
+class Playback(unittest.TestCase):
+    def test_seek_pause_tail(self):
+        out = []
+        p = loi.Player()
+        p._output, p._silence = out.append, lambda: None
+        with tempfile.TemporaryDirectory() as d:
+            f = os.path.join(d, "a.wav")
+            app.save_audio(np.zeros(SR * 4, dtype=np.float32), f)
+            p.load(f)
+            p.play()
+            self.assertEqual(out[-1], f)
+            p.seek(3)
+            self.assertAlmostEqual(app.audio_duration(out[-1]), 1.0, places=1)
+            time.sleep(0.05)
+            p.pause()
+            self.assertTrue(3.04 < p.position < 3.5 and not p.playing)
+            p.play()
+            p._started -= 5
+            self.assertTrue(p.tick())
+            self.assertEqual((p.playing, p.position), (False, 0.0))
+            p.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

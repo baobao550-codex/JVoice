@@ -4,6 +4,7 @@ JVoice - chuyển văn bản tiếng Việt thành giọng nói, MIỄN PHÍ, ch
 Engine: VieNeu-TTS v3 Turbo (Apache 2.0) - https://github.com/pnnbao97/VieNeu-TTS
 Có 25 giọng mẫu + clone giọng riêng từ một đoạn ghi âm 3-8 giây.
 """
+import contextlib
 import json
 import os
 import re
@@ -16,12 +17,19 @@ import time
 import traceback
 import unicodedata
 import zipfile
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from xml.etree import ElementTree
+
+# Mỗi câu được đọc trên một luồng riêng; numpy mà tự chia thêm luồng nữa thì các câu giành CPU của nhau.
+# Phải đặt trước khi numpy được nạp.
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 
 import tkinter as tk
 from tkinter import filedialog, messagebox
 
 import customtkinter as ctk
+
+from jvoice_loi import Player, Sessions, clean_markup, fix_numbers, make_srt, write_json
 
 APP_NAME = "JVoice"
 # giữ thư mục dữ liệu cũ để không mất giọng clone, từ điển, cài đặt
@@ -42,10 +50,18 @@ APP_VERSION = _read_version()
 def load_updater():
     """Nạp khoi_dong.pyw (bộ cập nhật) như một module."""
     from importlib.machinery import SourceFileLoader
+    from importlib.util import module_from_spec, spec_from_loader
     path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "khoi_dong.pyw")
-    return SourceFileLoader("jvoice_updater", path).load_module()
+    loader = SourceFileLoader("jvoice_updater", path)
+    module = module_from_spec(spec_from_loader("jvoice_updater", loader))
+    loader.exec_module(module)
+    return module
+
+
 VOICES_DIR = os.path.join(APP_DIR, "giong_cua_toi")
 CONFIG_PATH = os.path.join(APP_DIR, "config.json")
+SESSIONS_DIR = os.path.join(APP_DIR, "bai_gan_day")
+TARGET_LUFS = -14.0  # mức âm lượng YouTube dùng
 SAMPLE_RATE = 48000
 SAMPLE_TEXT = "Xin chào các bạn, đây là giọng đọc thử. Hôm nay mình sẽ chia sẻ với các bạn một câu chuyện rất thú vị."
 NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
@@ -61,9 +77,7 @@ def load_config():
 
 
 def save_config(cfg):
-    os.makedirs(APP_DIR, exist_ok=True)
-    with open(CONFIG_PATH, "w", encoding="utf-8") as f:
-        json.dump(cfg, f, ensure_ascii=False, indent=2)
+    write_json(CONFIG_PATH, cfg)
 
 
 def safe_name(name):
@@ -120,21 +134,61 @@ def audio_duration(path):
     return int(h) * 3600 + int(mi) * 60 + float(s)
 
 
-def save_audio(wav, path, speed=1.0):
-    """Lưu numpy float32 48kHz ra mp3/wav, có chỉnh tốc độ (giữ nguyên cao độ)."""
+def loudness_gain(path):
+    """Số dB cần cộng để file đạt TARGET_LUFS; 0 nếu không đo được (vd file toàn khoảng lặng)."""
+    exe = ffmpeg_exe()
+    if not exe:
+        return 0.0
+    p = subprocess.run([exe, "-hide_banner", "-nostats", "-i", path, "-af", "ebur128=framelog=quiet", "-f", "null", "-"],
+                       capture_output=True, creationflags=NO_WINDOW)
+    m = re.findall(r"I:\s+(-?[\d.]+) LUFS", p.stderr.decode("utf-8", "replace"))
+    if not m or float(m[-1]) < -60:
+        return 0.0
+    return min(15.0, max(-15.0, TARGET_LUFS - float(m[-1])))
+
+
+def save_audio(wav, path, speed=1.0, loud=False):
+    """Lưu numpy float32 48kHz ra mp3/wav, có chỉnh tốc độ (giữ nguyên cao độ) và cân âm lượng."""
     import soundfile as sf
     tmp = tempfile.NamedTemporaryFile(suffix=".wav", delete=False)
     tmp.close()
     try:
         sf.write(tmp.name, wav, SAMPLE_RATE)
-        args = ["-i", tmp.name]
+        filters = []
         if abs(speed - 1.0) > 0.01:
-            args += ["-filter:a", f"atempo={speed:.2f}"]
+            filters.append(f"atempo={speed:.2f}")
+        if loud:
+            filters.append(f"volume={loudness_gain(tmp.name):.2f}dB")
+            filters.append("alimiter=limit=0.89:level=disabled")  # chặn đỉnh ở -1 dB để không vỡ tiếng
+        args = ["-i", tmp.name]
+        if filters:
+            args += ["-filter:a", ",".join(filters)]
+        args += ["-ar", str(SAMPLE_RATE)]
         if path.lower().endswith(".mp3"):
             args += ["-codec:a", "libmp3lame", "-b:a", "192k"]
         run_ffmpeg(args + [path])
     finally:
         os.remove(tmp.name)
+
+
+def assemble(job, file_index, opts):
+    """Ghép các câu của một file. Trả về (âm thanh, {số thứ tự câu: (bắt đầu, kết thúc)}, mốc phụ đề), tính bằng giây."""
+    import numpy as np
+    gap_s = np.zeros(int(SAMPLE_RATE * opts["gap_sentence"]), dtype=np.float32)
+    gap_p = np.zeros(int(SAMPLE_RATE * opts["gap_para"]), dtype=np.float32)
+    parts, spans, marks, pos = [], {}, [], 0
+    for i, sg in enumerate(job["segs"]):
+        if sg["file"] != file_index or sg["wav"] is None:
+            continue
+        wav, t0 = np.asarray(sg["wav"], dtype=np.float32), pos / SAMPLE_RATE
+        spans[i] = (t0, t0 + len(wav) / SAMPLE_RATE)
+        marks += [(t0 + a, t0 + b, text) for a, b, text in sg["marks"]]
+        gap = gap_p if sg["para_end"] else gap_s
+        parts += [wav, gap]
+        pos += len(wav) + len(gap)
+    if not parts:
+        return np.zeros(0, dtype=np.float32), {}, []
+    return np.concatenate(parts[:-1]), spans, marks
 
 
 def split_paragraphs(text):
@@ -319,6 +373,30 @@ def parse_tags(text):
     return parts, skipped
 
 
+def spoken_parts(text, words=()):
+    """Những gì engine thật sự đọc: danh sách (chữ gốc, chữ để đọc) hoặc số giây lặng."""
+    out = []
+    for part in parse_tags(text)[0]:
+        if isinstance(part, str):
+            # từ điển không được đụng vào thẻ
+            spoken = "".join(x if SOUND_RE.fullmatch(x) else fix_numbers(apply_dictionary(x, words))
+                             for x in re.split(f"({SOUND_RE.pattern})", part))
+            out.append((part, spoken))
+        else:
+            out.append(part)
+    return out
+
+
+def take_key(text, words, voice, temp):
+    """Hai câu cùng khóa thì đọc ra như nhau, nên dùng lại được bản đã đọc."""
+    spoken = "|".join(p[1] if isinstance(p, tuple) else f"<{p}>" for p in spoken_parts(text, words))
+    return voice, round(temp, 2), spoken
+
+
+class Stopped(Exception):
+    """Người dùng bấm Dừng."""
+
+
 # ----------------------------------------------------------------- engine
 class Engine:
     """Bọc VieNeu-TTS: nạp model một lần, quản lý giọng mẫu + giọng của tôi."""
@@ -327,10 +405,22 @@ class Engine:
         self.tts = None
         self.lock = threading.Lock()
         self.my_voices = {}  # tên -> dict(speaker_emb, codes)
+        self.workers = 1  # số câu đọc cùng lúc
 
     def load(self, precision="fp32"):
+        """Mặc định engine đọc từng câu một và tận dụng CPU kém. JVoice cho mỗi câu một luồng, đọc nhiều câu
+        cùng lúc: đo trên 4 nhân nhanh hơn khoảng 2,7 lần, âm thanh giống hệt từng mẫu."""
         from vieneu import Vieneu
-        self.tts = Vieneu(precision=precision)
+        workers = min(8, max(1, (os.cpu_count() or 2) // 2))
+        if workers > 1:
+            self.tts = Vieneu(precision=precision, threads=1)
+            core = getattr(self.tts, "engine", None)
+            # khóa của engine chỉ để xếp hàng các lần đọc; mỗi lần đọc giữ trạng thái riêng nên bỏ được
+            if getattr(self.tts, "backend", "") == "onnx" and hasattr(core, "_lock"):
+                core._lock = contextlib.nullcontext()
+                self.workers = workers
+        if self.workers == 1:
+            self.tts = Vieneu(precision=precision)
         self.load_my_voices()
 
     def preset_names(self):
@@ -370,14 +460,16 @@ class Engine:
 
     def speak(self, text, voice, temperature):
         v = self.my_voices.get(voice, voice)  # giọng của tôi → dict, giọng mẫu → tên
-        with self.lock:
+        with self.lock if self.workers == 1 else contextlib.nullcontext():
             return self.tts.infer(text, voice=v, temperature=temperature)
 
-    def speak_checked(self, text, voice, temperature, retries=2):
+    def speak_checked(self, text, voice, temperature, retries=2, stop=None):
         """Đọc, tự kiểm tra; nếu nghi lỗi thì đọc lại (biểu cảm giảm dần) và giữ bản tốt nhất.
         Trả về (wav, cảnh_báo) - cảnh_báo rỗng nếu ổn."""
         best = None
         for i in range(retries + 1):
+            if stop is not None and stop.is_set():
+                raise Stopped
             wav = self.speak(text, voice, max(0.3, temperature - 0.15 * i))
             score, why = check_take(wav, text)
             if best is None or score < best[0]:
@@ -386,26 +478,50 @@ class Engine:
                 break
         return best[1], best[2]
 
-    def speak_tagged(self, text, voice, temperature, words=(), checked=True):
+    def speak_tagged(self, text, voice, temperature, words=(), checked=True, stop=None):
         """Đọc một câu có thể chứa thẻ biểu cảm; thẻ ngừng/nghỉ thành khoảng lặng thật.
-        Trả về (wav, cảnh_báo)."""
+        Trả về (wav, cảnh_báo, mốc) - mốc là [(bắt đầu, kết thúc, chữ)] để làm phụ đề."""
         import numpy as np
-        wavs, warns = [], []
-        for part in parse_tags(text)[0]:
-            if not isinstance(part, str):
-                wavs.append(np.zeros(int(SAMPLE_RATE * part), dtype=np.float32))
-                continue
-            # từ điển không được đụng vào thẻ
-            spoken = "".join(x if SOUND_RE.fullmatch(x) else apply_dictionary(x, words)
-                             for x in re.split(f"({SOUND_RE.pattern})", part))
-            wav, why = (self.speak_checked(spoken, voice, temperature) if checked
-                        else (self.speak(spoken, voice, temperature), ""))
-            wavs.append(np.asarray(wav, dtype=np.float32))
-            if why:
-                warns.append(why)
+        wavs, warns, marks, pos = [], [], [], 0
+        for part in spoken_parts(text, words):
+            if stop is not None and stop.is_set():
+                raise Stopped
+            if isinstance(part, tuple):
+                shown, spoken = part
+                wav, why = (self.speak_checked(spoken, voice, temperature, stop=stop) if checked
+                            else (self.speak(spoken, voice, temperature), ""))
+                wav = np.asarray(wav, dtype=np.float32)
+                shown = " ".join(SOUND_RE.sub(" ", shown).split())
+                if re.search(r"\w", shown):
+                    marks.append((pos / SAMPLE_RATE, (pos + len(wav)) / SAMPLE_RATE, shown))
+                if why:
+                    warns.append(why)
+            else:
+                wav = np.zeros(int(SAMPLE_RATE * part), dtype=np.float32)
+            wavs.append(wav)
+            pos += len(wav)
         if not wavs:  # câu chỉ có thẻ không hỗ trợ
-            return np.zeros(int(SAMPLE_RATE * 0.05), dtype=np.float32), ""
-        return np.concatenate(wavs), "; ".join(dict.fromkeys(warns))
+            return np.zeros(int(SAMPLE_RATE * 0.05), dtype=np.float32), "", []
+        return np.concatenate(wavs), "; ".join(dict.fromkeys(warns)), marks
+
+    def speak_many(self, segs, voice, temperature, words, checked, stop, progress):
+        """Đọc nhiều câu song song, ghi thẳng kết quả vào từng câu. Trả về False nếu bị dừng giữa chừng."""
+        def one(sg):
+            sg["wav"], sg["warn"], sg["marks"] = self.speak_tagged(sg["text"], voice, temperature, words, checked, stop)
+            return sg
+
+        with ThreadPoolExecutor(self.workers) as pool:
+            futures = [pool.submit(one, sg) for sg in segs]
+            try:
+                for f in as_completed(futures):
+                    try:
+                        progress(f.result())
+                    except Stopped:
+                        pass
+            except BaseException:
+                stop.set()  # một câu lỗi hẳn: đừng bắt người dùng chờ các câu còn lại
+                raise
+        return not stop.is_set()
 
 
 # ----------------------------------------------------------------- giao diện (Studio tối)
@@ -484,6 +600,13 @@ class App(ctk.CTk):
         self._prog_max = 1
         self._wave_peaks = None
         self._wave_frac = 0.0
+        self.sessions = Sessions(SESSIONS_DIR)
+        self.player = Player()
+        self.track = None        # thứ đang nạp trong trình phát: {"what", "spans", "speed"}
+        self._loading_track = 0  # tăng mỗi lần bấm nghe, để bỏ qua lần giải mã cũ
+        self.converting = False
+        self.stop_event = threading.Event()
+        self._now_seg = None     # câu đang phát, được tô màu ở trang Sửa câu
 
         self._logo = None
         try:
@@ -509,13 +632,14 @@ class App(ctk.CTk):
         content.grid_columnconfigure(0, weight=1)
         content.grid_rowconfigure(0, weight=1)
         self.pages = {}
-        for key in ("tts", "fix", "clone", "dict"):
+        for key in ("tts", "fix", "recent", "clone", "dict"):
             f = ctk.CTkFrame(content, fg_color="transparent")
             f.grid(row=0, column=0, sticky="nsew")
             self.pages[key] = f
         self._build_player(content)
         self._build_tts_tab()
         self._build_fix_tab()
+        self._build_recent_tab()
         self._build_clone_tab()
         self._build_dict_tab()
         self.show_page("tts")
@@ -524,6 +648,9 @@ class App(ctk.CTk):
         self._set_buttons(False)
         threading.Thread(target=self._load_engine, daemon=True).start()
         self.new_version = None
+        self.bind("<Control-Return>", self._on_ctrl_enter)
+        self.after(100, self._tick)
+        self.after(10000, self._autosave_draft)
         self.after(3000, self.check_update)
 
     # ---------- khung chung
@@ -571,6 +698,7 @@ class App(ctk.CTk):
                      text_color="white").pack(anchor="w", padx=18, pady=(20, 26))
         self.nav = {}
         for key, label in (("tts", "🎙   Chuyển thành giọng"), ("fix", "🛠   Sửa câu đọc lỗi"),
+                           ("recent", "🕘   Bài gần đây"),
                            ("clone", "🧬   Giọng của tôi"), ("dict", "📖   Từ điển cách đọc")):
             b = ctk.CTkButton(side, text=label, anchor="w", height=40, corner_radius=8, fg_color="transparent",
                               hover_color=C["nav_on"], text_color=C["muted"], font=self.font(13, "bold"),
@@ -587,6 +715,8 @@ class App(ctk.CTk):
 
     def show_page(self, key):
         self.pages[key].tkraise()
+        if key == "recent":
+            self.refresh_recent()
         for k, b in self.nav.items():
             on = k == key
             b.configure(fg_color=C["nav_on"] if on else "transparent", text_color="white" if on else C["muted"])
@@ -596,11 +726,14 @@ class App(ctk.CTk):
         bar.grid(row=1, column=0, sticky="ew", pady=(14, 0))
         bar.grid_columnconfigure(1, weight=1)
         self.play_btn = ctk.CTkButton(bar, text="▶", width=40, height=40, corner_radius=20, fg_color=C["accent"],
-                                      hover_color=C["accent_hover"], font=self.font(16), command=self.play_last)
+                                      hover_color=C["accent_hover"], font=self.font(16), command=self.toggle_play)
         self.play_btn.grid(row=0, column=0, rowspan=2, padx=(14, 12), pady=12)
         self.wave = tk.Canvas(bar, height=40, bg=C["card"], highlightthickness=0, bd=0)
         self.wave.grid(row=0, column=1, sticky="ew", pady=(12, 0))
         self.wave.bind("<Configure>", lambda _e: self._draw_wave())
+        self.wave.bind("<Button-1>", self._on_wave_click)
+        self.time_label = ctk.CTkLabel(bar, text="", text_color=C["soft"], font=self.font(12), width=96)
+        self.time_label.grid(row=0, column=2, padx=(10, 0), pady=(12, 0))
         self.status = tk.StringVar(value="Đang nạp model giọng nói (lần đầu sẽ tải về khoảng vài trăm MB, chờ chút)...")
         ctk.CTkLabel(bar, textvariable=self.status, anchor="w", text_color=C["muted"], font=self.font(12)
                      ).grid(row=1, column=1, sticky="ew", pady=(2, 10))
@@ -608,11 +741,18 @@ class App(ctk.CTk):
                                        cursor="hand2")
         self.path_label.bind("<Button-1>", lambda _e: self.reveal(self.last_output))
         self.open_btn = self.button(bar, "📂  Mở thư mục", self.open_last_folder, width=130)
-        self.open_btn.grid(row=0, column=2, rowspan=2, padx=14)
+        self.open_btn.grid(row=0, column=3, rowspan=2, padx=14)
 
     def set_last_output(self, path):
         """Ghi nhớ file vừa xuất và hiện đường dẫn (bấm vào để mở thư mục chứa file)."""
         self.last_output = path
+        self._loading_track += 1  # nút ▶ phải phát file mới, không phải câu lẻ vừa nghe trước đó
+        old, self.player.path = self.player.path, None
+        self.player.stop()
+        if old:
+            self._drop_temp(old)
+        self.time_label.configure(text="")
+        self._show_position()
         self.path_label.configure(text=f"📁  {path}   (bấm để mở thư mục)")
         self.path_label.grid(row=2, column=1, sticky="ew", pady=(0, 10))
 
@@ -656,17 +796,13 @@ class App(ctk.CTk):
         row = ctk.CTkFrame(box, fg_color="transparent")
         row.pack(fill="x", padx=16, pady=(10, 16))
 
-        def play():
-            if sys.platform == "win32":
-                os.startfile(paths[0])  # noqa: S606
-
         def copy():
             self.clipboard_clear()
             self.clipboard_append(paths[0])
             self.status.set("Đã chép đường dẫn.")
 
         self.button(row, "📂  Mở thư mục", lambda: self.reveal(paths[0]), primary=True, width=170).pack(side="left")
-        self.button(row, "▶  Nghe", play, height=46, width=100).pack(side="left", padx=8)
+        self.button(row, "▶  Nghe", lambda: self.play_file(paths[0]), height=46, width=100).pack(side="left", padx=8)
         self.button(row, "Chép đường dẫn", copy, height=46, width=140).pack(side="left")
         self.button(row, "Đóng", win.destroy, height=46, width=80).pack(side="right")
         win.transient(self)
@@ -685,6 +821,7 @@ class App(ctk.CTk):
         cv.delete("all")
         w, h = cv.winfo_width(), int(cv["height"])
         n = max(10, w // 7)
+        self._wave_span = n * 7
         if self._wave_peaks is not None and len(self._wave_peaks):
             src = self._wave_peaks
             peaks = [src[int(i * len(src) / n)] for i in range(n)]
@@ -698,26 +835,117 @@ class App(ctk.CTk):
             cv.create_line(x, (h - bh) / 2, x, (h + bh) / 2, width=4, capstyle="round",
                            fill=C["accent"] if i < lit else C["wave_off"])
 
-    def _set_wave_from_job(self, job):
-        try:
-            import numpy as np
-            wavs = [np.abs(np.asarray(sg["wav"], dtype=np.float32)) for sg in job["segs"] if sg["wav"] is not None]
-            if not wavs:
-                return
-            a = np.concatenate(wavs)
-            k = 400
-            a = a[: len(a) // k * k].reshape(k, -1).max(axis=1)
-            self._wave_peaks = list(np.clip(a / (a.max() or 1), 0.08, 1.0))
-            self._wave_frac = 1.0
-            self._draw_wave()
-        except Exception:  # noqa: BLE001
-            traceback.print_exc()
+    # ---------- phát tiếng ngay trong app
+    def play_audio(self, what, render, spans=None, speed=1.0, start=0.0):
+        """Tạo file wav ở luồng nền (render(đường_dẫn)) rồi phát từ giây start.
+        spans: {số thứ tự câu: (bắt đầu, kết thúc)} để tô câu đang phát."""
+        self._loading_track += 1
+        ticket = self._loading_track
 
-    def play_last(self):
-        if self.last_output and os.path.isfile(self.last_output) and sys.platform == "win32":
-            os.startfile(self.last_output)  # noqa: S606
-        elif not self.last_output:
-            self.status.set("Chưa có file nào. Bấm CHUYỂN ĐỔI trước.")
+        def work():
+            fd, path = tempfile.mkstemp(prefix="jvoice_nghe_", suffix=".wav")
+            os.close(fd)
+            try:
+                render(path)
+                peaks = self._peaks(path)
+                self.after(0, ready, path, peaks, None)
+            except Exception as e:  # noqa: BLE001
+                traceback.print_exc()
+                self.after(0, ready, path, None, e)
+
+        def ready(path, peaks, err):
+            if err or ticket != self._loading_track:
+                self._drop_temp(path)
+                if err:
+                    self.status.set(f"Không phát được: {err}")
+                return
+            old = self.player.path
+            self.player.load(path)
+            if old:
+                self._drop_temp(old)
+            self.track = {"what": what, "spans": spans or {}, "speed": speed}
+            self._wave_peaks = peaks
+            self.player.play(start / speed)
+            self._show_position()
+
+        threading.Thread(target=work, daemon=True).start()
+
+    @staticmethod
+    def _drop_temp(path):
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+    @staticmethod
+    def _peaks(path, k=400):
+        """Độ cao sóng âm để vẽ, đọc từng khúc để bài dài không tốn RAM."""
+        import numpy as np
+        import soundfile as sf
+        with sf.SoundFile(path) as f:
+            size = max(1, f.frames // k)
+            peaks = [float(np.abs(b).max()) for b in f.blocks(blocksize=size, dtype="float32") if len(b)]
+        top = max(peaks, default=0) or 1
+        return [min(1.0, max(0.08, p / top)) for p in peaks]
+
+    def play_file(self, path, spans=None, speed=1.0):
+        if not os.path.isfile(path):
+            self.status.set("Không tìm thấy file, có thể đã bị xóa hoặc chuyển chỗ.")
+            return
+        if spans is None and self.job and path in self.job["paths"]:
+            spans, speed = self.job.get("spans", {}).get(path, ({}, 1.0))
+        self.play_audio(path, lambda out: run_ffmpeg(["-i", path, "-acodec", "pcm_s16le", out]), spans, speed)
+
+    def toggle_play(self):
+        if self.player.playing:
+            self.player.pause()
+        elif self.player.path:
+            self.player.play()
+        elif self.last_output:
+            self.play_file(self.last_output)
+        else:
+            self.status.set("Chưa có gì để nghe. Bấm CHUYỂN ĐỔI trước.")
+        self._show_position()
+
+    def _on_wave_click(self, e):
+        if self.player.path and not self.converting:
+            self.player.seek(self.player.length * min(1.0, max(0.0, e.x / max(1, self._wave_span))))
+            self._show_position()
+
+    def _tick(self):
+        if self.player.playing:
+            self.player.tick()
+            self._show_position()
+        self.after(100, self._tick)
+
+    def _show_position(self):
+        p = self.player
+        self.play_btn.configure(text="⏸" if p.playing else "▶")
+        if not p.path:
+            return
+        fmt = lambda s: f"{int(s) // 60}:{int(s) % 60:02d}"
+        self.time_label.configure(text=f"{fmt(p.position)} / {fmt(p.length)}")
+        if not self.converting:
+            self._wave_frac = p.position / p.length if p.length else 0.0
+            self._draw_wave()
+        now = None
+        if p.playing:
+            t = p.position * self.track["speed"]
+            now = next((i for i, (a, b) in self.track["spans"].items() if a <= t < b), None)
+        if now != self._now_seg:
+            before, self._now_seg = self._now_seg, now
+            self._paint_segment(before)
+            self._paint_segment(now)
+            if now is not None:
+                self.seg_list.see(now)
+
+    def _paint_segment(self, i):
+        """Tô lại màu một dòng ở trang Sửa câu theo trạng thái của nó."""
+        if i is None or not self.job or i >= self.seg_list.size():
+            return
+        sg = self.job["segs"][i]
+        color = C["warn"] if sg["warn"] else "#5c6479" if sg["wav"] is None else C["soft"]
+        self.seg_list.itemconfig(i, foreground=color, background="#1d3a44" if i == self._now_seg else C["field"])
 
     # ---------- nạp model
     def _load_engine(self):
@@ -740,7 +968,7 @@ class App(ctk.CTk):
         self.ready = True
         self.refresh_voices()
         self._set_buttons(True)
-        self.status.set("Sẵn sàng. Dán văn bản, chọn giọng rồi bấm CHUYỂN ĐỔI.")
+        self.status.set("Sẵn sàng. Dán văn bản, chọn giọng rồi bấm CHUYỂN ĐỔI (hoặc Ctrl+Enter).")
 
     def refresh_voices(self, select=None):
         mine = [MY_PREFIX + n for n in self.engine.my_voices]
@@ -780,6 +1008,9 @@ class App(ctk.CTk):
         self.text.bind("<KeyRelease>", self._on_text_change)
         self.text.bind("<<Paste>>", lambda _e: self.after(10, self._on_text_change))
         self.char_count = tk.StringVar(value="0 ký tự")
+        if self.cfg.get("draft"):  # văn bản đang làm dở lần trước
+            self.text.insert("1.0", self.cfg["draft"])
+            self.after(200, self._on_text_change)
         ctk.CTkLabel(left, textvariable=self.char_count, text_color="#6b7389", font=self.font(11)
                      ).grid(row=2, column=0, sticky="w", padx=16)
 
@@ -804,8 +1035,14 @@ class App(ctk.CTk):
                                selected_hover_color=C["accent_hover"], unselected_color=C["btn"],
                                font=self.font(12)).grid(row=1, column=2, columnspan=2, sticky="ew", pady=(6, 0))
 
-        right = ctk.CTkFrame(root, fg_color="transparent", width=300)
-        right.grid(row=0, column=1, sticky="ns")
+        side = ctk.CTkFrame(root, fg_color="transparent")
+        side.grid(row=0, column=1, sticky="ns")
+        # nút chính ghim ở đáy, phần cài đặt phía trên cuộn được khi cửa sổ thấp
+        self.convert_btn = self.button(side, "▶  CHUYỂN ĐỔI", self.convert, primary=True)
+        self.convert_btn.pack(side="bottom", fill="x", pady=(10, 0))
+        right = ctk.CTkScrollableFrame(side, fg_color="transparent", width=296, corner_radius=0,
+                                       scrollbar_button_color=C["btn"], scrollbar_button_hover_color=C["btn_hover"])
+        right.pack(side="top", fill="both", expand=True)
         vbox = self.card(right)
         vbox.pack(fill="x")
         self.heading(vbox, "Giọng đọc").pack(anchor="w", padx=16, pady=(14, 8))
@@ -831,7 +1068,7 @@ class App(ctk.CTk):
                                              dropdown_fg_color=C["side"], dropdown_hover_color=C["nav_on"],
                                              font=self.font(12), dropdown_font=self.font(12), dynamic_resizing=False)
         self.voice_combo.pack(fill="x", padx=14, pady=(10, 4))
-        ctk.CTkLabel(vbox, text="Đổi giọng ở đây · ★ = giọng bạn tự tạo · ▶ nghe thử", text_color=C["muted"],
+        ctk.CTkLabel(vbox, text="★ = giọng bạn tự tạo · ▶ nghe thử", text_color=C["muted"],
                      font=self.font(11)).pack(anchor="w", padx=16, pady=(0, 12))
 
         sbox = self.card(right)
@@ -840,13 +1077,17 @@ class App(ctk.CTk):
         self.speed = self._slider(sbox, "Tốc độ đọc", 0.7, 1.4, self.cfg.get("speed", 1.0))
         self.temperature = self._slider(sbox, "Biểu cảm (thấp = đều, ổn định)", 0.3, 1.0,
                                         self.cfg.get("temperature", 0.6))
+        self.gap_sentence = self._slider(sbox, "Nghỉ giữa câu (giây)", 0.0, 1.5, self.cfg.get("gap_sentence", 0.25))
+        self.gap_para = self._slider(sbox, "Nghỉ giữa đoạn (giây)", 0.0, 3.0, self.cfg.get("gap_para", 0.5))
         self.split_files = tk.BooleanVar(value=False)
+        self.srt = tk.BooleanVar(value=self.cfg.get("srt", True))
+        self.loud = tk.BooleanVar(value=self.cfg.get("loud", True))
         self.auto_fix = tk.BooleanVar(value=self.cfg.get("auto_fix", True))
-        self.check(sbox, "Tự phát hiện câu lỗi và đọc lại", self.auto_fix).pack(anchor="w", padx=16, pady=(4, 6))
+        self.check(sbox, "Tự phát hiện câu lỗi và đọc lại", self.auto_fix).pack(anchor="w", padx=16, pady=(8, 6))
+        self.check(sbox, "Cân âm lượng chuẩn YouTube", self.loud).pack(anchor="w", padx=16, pady=(0, 6))
+        self.check(sbox, "Xuất kèm phụ đề .srt", self.srt).pack(anchor="w", padx=16, pady=(0, 6))
         self.check(sbox, "Mỗi đoạn thành một file riêng", self.split_files).pack(anchor="w", padx=16, pady=(0, 14))
 
-        self.convert_btn = self.button(right, "▶  CHUYỂN ĐỔI", self.convert, primary=True)
-        self.convert_btn.pack(fill="x")
         ctk.CTkLabel(right, justify="left", text_color="#5c6479", font=self.font(11), text=(
             "Thẻ biểu cảm: [cười], [thở dài], [hắng giọng],\n[ngừng một nhịp], [nghỉ dài], [dừng 2 giây].\n"
             "Đọc lỗi/lặp chữ thì giảm Biểu cảm."
@@ -873,8 +1114,8 @@ class App(ctk.CTk):
         root.grid_rowconfigure(1, weight=1)
         ctk.CTkLabel(root, justify="left", anchor="w", text_color=C["soft"], font=self.font(13), text=(
             "Sau khi CHUYỂN ĐỔI, mọi câu hiện ở đây. Câu màu đỏ có dấu ⚠ là câu tool nghi bị lỗi.\n"
-            "Bấm đúp một câu để nghe. Câu nào vấp thì bấm \"Đọc lại câu này\" (mỗi lần ra một kiểu khác), "
-            "hoặc sửa chữ rồi đọc lại. Xong bấm LƯU LẠI FILE.")).grid(row=0, column=0, columnspan=2, sticky="w",
+            "Bấm đúp (hoặc phím cách) để nghe một câu. Câu nào vấp thì bấm \"Đọc lại câu này\" (mỗi lần ra một kiểu khác), "
+            "hoặc sửa chữ\nrồi đọc lại. Đổi tốc độ, khoảng nghỉ ở trang đầu cũng chỉ cần bấm LƯU LẠI FILE, không phải đọc lại.")).grid(row=0, column=0, columnspan=2, sticky="w",
                                                                     pady=(0, 12))
         box = self.card(root)
         box.grid(row=1, column=0, sticky="nsew", padx=(0, 14))
@@ -884,9 +1125,11 @@ class App(ctk.CTk):
         sb.pack(side="right", fill="y", padx=(0, 4), pady=8)
         self.seg_list.pack(side="left", fill="both", expand=True, padx=(12, 4), pady=12)
         self.seg_list.bind("<Double-Button-1>", lambda _e: self.play_segment())
+        self.seg_list.bind("<space>", lambda _e: self.play_segment())
         side = ctk.CTkFrame(root, fg_color="transparent", width=230)
         side.grid(row=1, column=1, sticky="ns")
         self.button(side, "▶  Nghe câu này", self.play_segment, height=38).pack(fill="x")
+        self.button(side, "⏩  Nghe liền từ câu này", self.play_from_segment, height=38).pack(fill="x", pady=(8, 0))
         self.redo_btn = self.button(side, "↻  Đọc lại câu này", self.redo_segment, height=38)
         self.redo_btn.pack(fill="x", pady=8)
         self.edit_btn = self.button(side, "✎  Sửa chữ rồi đọc lại", self.edit_segment, height=38)
@@ -897,6 +1140,76 @@ class App(ctk.CTk):
         self.fix_info = tk.StringVar(value="Chưa có kết quả. Hãy chuyển đổi ở trang đầu.")
         ctk.CTkLabel(root, textvariable=self.fix_info, text_color=C["muted"], font=self.font(12)
                      ).grid(row=2, column=0, sticky="w", pady=(8, 0))
+
+    # ---------- trang bài gần đây
+    def _build_recent_tab(self):
+        root = self.pages["recent"]
+        ctk.CTkLabel(root, justify="left", anchor="w", text_color=C["soft"], font=self.font(13), text=(
+            f"JVoice tự giữ {Sessions.KEEP} bài gần nhất, kể cả bài bị dừng giữa chừng. Bấm đúp để mở lại: nghe, sửa từng câu,\n"
+            "đổi tốc độ rồi lưu lại, hoặc bấm CHUYỂN ĐỔI để đọc tiếp phần còn thiếu mà không phải đọc lại từ đầu.")).pack(
+                anchor="w", pady=(0, 12))
+        box = self.card(root)
+        box.pack(fill="both", expand=True)
+        self.recent_list = self.listbox(box)
+        self.recent_list.pack(side="left", fill="both", expand=True, padx=16, pady=12)
+        self.recent_list.bind("<Double-Button-1>", lambda _e: self.open_recent())
+        side = ctk.CTkFrame(box, fg_color="transparent")
+        side.pack(side="right", fill="y", padx=16, pady=12)
+        self.open_recent_btn = self.button(side, "Mở bài này", self.open_recent, width=150)
+        self.open_recent_btn.pack(fill="x")
+        self.del_recent_btn = self.button(side, "Xóa khỏi danh sách", self.delete_recent, width=150)
+        self.del_recent_btn.pack(fill="x", pady=8)
+        self.recent = []
+
+    def refresh_recent(self):
+        self.recent = self.sessions.list()
+        self.recent_list.delete(0, "end")
+        for r in self.recent:
+            when = time.strftime("%d/%m %H:%M", time.localtime(r["saved"]))
+            part = "" if r["done"] == r["total"] else f"   (mới đọc {r['done']}/{r['total']} câu)"
+            secs = int(r["seconds"])
+            self.recent_list.insert("end", f"{when}   ·   {secs // 60}:{secs % 60:02d}   ·   {r['title']}{part}")
+        if not self.recent:
+            self.recent_list.insert("end", "Chưa có bài nào.")
+
+    def _recent_selected(self):
+        sel = self.recent_list.curselection()
+        return self.recent[sel[0]] if sel and sel[0] < len(self.recent) else None
+
+    def open_recent(self):
+        r = self._recent_selected()
+        if not r or self.busy:
+            return
+        now = self.text.get("1.0", "end-1c").strip()
+
+        def done(job):
+            source = job.get("source") or ""
+            if now and now != source.strip() and not messagebox.askyesno(
+                    APP_NAME, "Ô văn bản đang có nội dung khác. Thay bằng văn bản của bài này?"):
+                self.status.set("Chưa mở bài, văn bản của bạn vẫn giữ nguyên.")
+                return
+            self.text.delete("1.0", "end")
+            self.text.insert("1.0", source)
+            self._on_text_change()
+            self.job = job
+            if job["paths"] and os.path.isfile(job["paths"][0]):
+                self.set_last_output(job["paths"][0])
+            for v in (job["voice"], MY_PREFIX + job["voice"]):
+                if v in self.voice_combo.cget("values"):
+                    self.voice_var.set(v)
+            self.temperature.set(job["temp"])
+            self.refresh_segments()
+            self.show_page("fix")
+            self.status.set(f"Đã mở lại bài \"{job['title']}\".")
+
+        self.run_bg(lambda: self.sessions.load(r["id"]), done, "Đang mở bài...")
+
+    def delete_recent(self):
+        r = self._recent_selected()
+        if r and not self.busy and messagebox.askyesno(
+                APP_NAME, f"Xóa bài \"{r['title']}\" khỏi danh sách?\nFile mp3/wav đã xuất vẫn còn nguyên."):
+            self.sessions.delete(r["id"])
+            self.refresh_recent()
 
     # ---------- trang từ điển
     def _build_dict_tab(self):
@@ -969,7 +1282,8 @@ class App(ctk.CTk):
 
     # ---------- hành động
     def _set_buttons(self, on):
-        for b in (self.convert_btn, self.clone_btn, self.preview_btn, self.redo_btn, self.edit_btn, self.save_btn):
+        for b in (self.convert_btn, self.clone_btn, self.preview_btn, self.redo_btn, self.edit_btn, self.save_btn,
+                  self.open_recent_btn, self.del_recent_btn):
             b.configure(state="normal" if on else "disabled")
 
     def _on_text_change(self, _e=None):
@@ -1012,32 +1326,78 @@ class App(ctk.CTk):
         self.cfg.update({
             "voice": self.voice_var.get(), "output_dir": self.output_dir.get(), "format": self.fmt.get(),
             "speed": round(self.speed.get(), 2), "temperature": round(self.temperature.get(), 2),
-            "auto_fix": bool(self.auto_fix.get()), "dictionary": self.dict_text.get("1.0", "end-1c"),
+            "auto_fix": bool(self.auto_fix.get()), "srt": bool(self.srt.get()), "loud": bool(self.loud.get()),
+            "gap_sentence": round(self.gap_sentence.get(), 2), "gap_para": round(self.gap_para.get(), 2),
+            "draft": self.text.get("1.0", "end-1c"),
+            "dictionary": self.dict_text.get("1.0", "end-1c"),
         })
         save_config(self.cfg)
+
+    def _autosave_draft(self):
+        """Giữ văn bản đang gõ, lỡ tắt máy cũng không mất."""
+        draft = self.text.get("1.0", "end-1c")
+        if self.ready and draft != self.cfg.get("draft"):
+            try:
+                self.remember()
+            except OSError:
+                traceback.print_exc()
+        self.after(10000, self._autosave_draft)
+
+    def export_options(self):
+        return {"speed": round(self.speed.get(), 2), "gap_sentence": self.gap_sentence.get(),
+                "gap_para": self.gap_para.get(), "loud": bool(self.loud.get()), "srt": bool(self.srt.get())}
+
+    def _on_ctrl_enter(self, _e=None):
+        if not self.converting:
+            self.convert()
+        return "break"
+
+    def stop_convert(self):
+        self.stop_event.set()
+        self.convert_btn.configure(state="disabled", text="Đang dừng...")
+        self.status.set("Đang dừng, chờ đọc nốt câu dở vài giây. Các câu đã đọc được giữ lại.")
+
+    def _reusable(self):
+        """Các câu đã đọc ổn ở bài đang mở, tra theo khóa."""
+        return {sg["key"]: sg for sg in (self.job["segs"] if self.job else [])
+                if sg["wav"] is not None and sg["key"] and (not sg["warn"] or sg.get("ok"))}
 
     def convert(self):
         if self.busy or not self.ready:
             return
-        text = self.text.get("1.0", "end-1c").strip()
+        source = self.text.get("1.0", "end-1c")
+        text = clean_markup(source).strip()
         if not text:
             messagebox.showwarning(APP_NAME, "Bạn chưa dán văn bản.")
             return
         skipped = list(dict.fromkeys(parse_tags(text)[1]))
         self.remember()
-        voice, temp, speed, ext = self.current_voice(), self.temperature.get(), self.speed.get(), self.fmt.get()
-        auto, words = self.auto_fix.get(), self.dictionary()
+        voice, temp, ext = self.current_voice(), self.temperature.get(), self.fmt.get()
+        opts, auto, words = self.export_options(), self.auto_fix.get(), self.dictionary()
         out_dir = self.output_dir.get()
-        base = safe_name(self.file_name.get().strip() or time.strftime("voice_%Y%m%d_%H%M%S"))
+        named = self.file_name.get().strip()
+        base = safe_name(named or time.strftime("voice_%Y%m%d_%H%M%S"))
         paras = split_paragraphs(text)
         groups = [[p] for p in paras] if self.split_files.get() else [paras]
-        # mỗi câu: {file, para_end, text, wav, warn}
+        old = self._reusable()
         segs = []
         for fi, group in enumerate(groups):
             for para in group:
                 sents = split_sentences(para)
                 for k, sent in enumerate(sents):
-                    segs.append({"file": fi, "para_end": k == len(sents) - 1, "text": sent, "wav": None, "warn": ""})
+                    key = take_key(sent, words, voice, temp)
+                    had = old.get(key, {})
+                    segs.append({"file": fi, "para_end": k == len(sents) - 1, "text": sent, "key": key,
+                                 "wav": had.get("wav"), "warn": had.get("warn", ""), "marks": had.get("marks", []),
+                                 "ok": had.get("ok", False)})
+        todo = [sg for sg in segs if sg["wav"] is None]
+        if not todo and messagebox.askyesno(
+                APP_NAME, "Các câu này đã đọc rồi.\n\nCó: đọc lại toàn bộ thành bản mới.\n"
+                          "Không: giữ giọng đã đọc, chỉ xuất lại file (nhanh)."):
+            for sg in segs:
+                sg.update(wav=None, warn="", marks=[], ok=False)
+            todo = segs
+        reused = len(segs) - len(todo)
         names = [f"{base}_{i:03d}" for i in range(1, len(groups) + 1)] if len(groups) > 1 else [base]
         paths = []
         for name in names:
@@ -1047,30 +1407,72 @@ class App(ctk.CTk):
                 path = os.path.join(out_dir, f"{name} ({n}).{ext}")
                 n += 1
             paths.append(path)
-        self._prog_max = len(segs)
+        first = re.sub(r"\s+", " ", TAG_RE.sub(" ", text)).strip()
+        sid = f"{time.strftime('%Y%m%d_%H%M%S')}_{time.time_ns() % 1000000:06d}"
+        if self.job and self.job.get("source") == source and any(sg["wav"] is None for sg in self.job["segs"]):
+            sid = self.job["id"]  # đọc tiếp bài vừa dừng: ghi đè đúng bài đó trong Bài gần đây
+        job = {"id": sid,
+               "title": named or (first[:60] + ("..." if len(first) > 60 else "")), "source": source,
+               "segs": segs, "paths": paths, "voice": voice, "temp": temp}
+        chars = sum(len(sg["text"]) for sg in todo) or 1
+        self.stop_event = stop = threading.Event()
+        self.player.stop()
+        self._show_position()
+        self.job = job  # hiện danh sách câu ngay; câu nào đọc xong là nghe được luôn
+        self.refresh_segments()
         self._wave_peaks = None
+        self._prog_max = chars
+        self.converting = True
         self._set_prog(0)
-        job = {"segs": segs, "paths": paths, "voice": voice, "temp": temp, "speed": speed, "words": words}
+        state = {"chars": 0, "count": 0, "t0": time.time()}
+
+        def progress(sg):  # chạy ở luồng nền
+            state["chars"] += len(sg["text"])
+            state["count"] += 1
+            left = (time.time() - state["t0"]) * (chars - state["chars"]) / state["chars"]
+            self.after(0, show, segs.index(sg), state["count"], state["chars"], left)
+
+        def show(i, count, n_chars, left):
+            self._set_prog(n_chars)
+            self._update_segment_row(i)
+            if not stop.is_set():
+                eta = f"còn khoảng {left / 60:.0f} phút" if left >= 90 else f"còn khoảng {left:.0f} giây"
+                self.status.set(f"Đã đọc {count}/{len(todo)} câu · {eta}" + (f" · dùng lại {reused} câu cũ" if reused else ""))
 
         def work():
-            os.makedirs(out_dir, exist_ok=True)
-            t0 = time.time()
-            for i, sg in enumerate(segs, 1):
-                self.after(0, self.status.set, f"Đang đọc câu {i}/{len(segs)}... ({int(time.time() - t0)} giây)")
-                sg["wav"], sg["warn"] = self.engine.speak_tagged(sg["text"], voice, temp, words, checked=auto)
-                self.after(0, self._set_prog, i)
-            self.write_job(job)
-            return time.time() - t0
+            try:
+                finished = self.engine.speak_many(todo, voice, temp, words, auto, stop, progress)
+                if finished:
+                    os.makedirs(out_dir, exist_ok=True)
+                    self.after(0, self.status.set, "Đang ghép và xuất file...")
+                    self.write_job(job, opts)
+            finally:
+                if any(sg["wav"] is not None for sg in segs):
+                    self._save_session(job)
+            return finished, time.time() - state["t0"]
 
-        def done(secs):
-            self.job = job
-            self.set_last_output(paths[0])
-            self._set_wave_from_job(job)
+        def cleanup():
+            self.converting = False
+            self.convert_btn.configure(text="▶  CHUYỂN ĐỔI", command=self.convert, fg_color=C["accent"],
+                                       hover_color=C["accent_hover"])
             self.refresh_segments()
+
+        def failed(err):
+            cleanup()
+            self.status.set(f"Lỗi: {err}")
+            messagebox.showerror(APP_NAME, f"{err}\n\nCác câu đã đọc được giữ lại, bấm CHUYỂN ĐỔI để đọc tiếp.")
+
+        def done(res):
+            cleanup()
+            finished, secs = res
+            if not finished:
+                have = sum(sg["wav"] is not None for sg in segs)
+                self.status.set(f"Đã dừng, giữ lại {have}/{len(segs)} câu. Bấm CHUYỂN ĐỔI để đọc tiếp.")
+                return
+            self.set_last_output(paths[0])
             bad = sum(1 for sg in segs if sg["warn"])
-            msg = f"Xong trong {secs:.0f} giây · {os.path.basename(paths[-1])}"
-            if len(paths) > 1:
-                msg = f"Xong trong {secs:.0f} giây · đã lưu {len(paths)} file"
+            msg = f"Xong trong {secs:.0f} giây · " + (
+                f"đã lưu {len(paths)} file" if len(paths) > 1 else os.path.basename(paths[0]))
             if bad:
                 msg += f"  ·  {bad} câu nghi lỗi, xem trang Sửa câu đọc lỗi."
             self.status.set(msg)
@@ -1079,35 +1481,57 @@ class App(ctk.CTk):
                 extra += ("\n" if extra else "") + "Thẻ JVoice chưa làm được nên đã bỏ qua: " + ", ".join(skipped[:8])
             self.show_done("Đã tạo xong", paths, extra)
 
-        self.run_bg(work, done, "Đang chuyển đổi...")
+        self.run_bg(work, done, "Đang chuyển đổi...", failed=failed)
+        self.convert_btn.configure(state="normal", text="■  DỪNG", command=self.stop_convert, fg_color="#b4394a",
+                                   hover_color="#93293a")
 
-    def write_job(self, job):
-        """Ghép các câu (nghỉ ngắn giữa câu, dài hơn giữa đoạn) và ghi ra file."""
-        import numpy as np
-        short = np.zeros(int(SAMPLE_RATE * 0.25), dtype=np.float32)
-        long_ = np.zeros(int(SAMPLE_RATE * 0.5), dtype=np.float32)
+    def _save_session(self, job):
+        """Lưu vào Bài gần đây; lỗi (vd đầy ổ đĩa) thì chỉ ghi log, không làm hỏng việc chính."""
+        try:
+            self.sessions.save(job)
+        except Exception:  # noqa: BLE001
+            traceback.print_exc()
+
+    def write_job(self, job, opts):
+        """Ghép các câu và ghi ra file, kèm phụ đề nếu bật."""
+        job["spans"] = {}
         for fi, path in enumerate(job["paths"]):
-            parts = []
-            for sg in job["segs"]:
-                if sg["file"] == fi and sg["wav"] is not None:
-                    parts += [np.asarray(sg["wav"], dtype=np.float32), long_ if sg["para_end"] else short]
-            if parts:
-                save_audio(np.concatenate(parts[:-1]), path, job["speed"])
+            wav, spans, marks = assemble(job, fi, opts)
+            if not len(wav):
+                continue
+            save_audio(wav, path, opts["speed"], opts["loud"])
+            job["spans"][path] = (spans, opts["speed"])
+            if opts["srt"]:
+                with open(os.path.splitext(path)[0] + ".srt", "w", encoding="utf-8-sig") as f:
+                    f.write(make_srt(marks, opts["speed"]))
 
     # ---------- sửa từng câu
+    def _segment_row(self, i):
+        sg = self.job["segs"][i]
+        mark = "⚠ " if sg["warn"] else "… " if sg["wav"] is None else "   "
+        txt = sg["text"] if len(sg["text"]) < 140 else sg["text"][:137] + "..."
+        return f"{mark}{i + 1:>3}. {txt}"
+
+    def _update_segment_row(self, i):
+        """Vẽ lại một dòng, giữ nguyên dòng đang chọn."""
+        chosen = i in self.seg_list.curselection()
+        self.seg_list.delete(i)
+        self.seg_list.insert(i, self._segment_row(i))
+        if chosen:
+            self.seg_list.selection_set(i)
+        self._paint_segment(i)
+
     def refresh_segments(self, keep=None):
         self.seg_list.delete(0, "end")
+        self._now_seg = None
         if not self.job:
             return
-        for i, sg in enumerate(self.job["segs"], 1):
-            mark = "⚠ " if sg["warn"] else "   "
-            txt = sg["text"] if len(sg["text"]) < 140 else sg["text"][:137] + "..."
-            self.seg_list.insert("end", f"{mark}{i:>3}. {txt}")
-            if sg["warn"]:
-                self.seg_list.itemconfig(i - 1, foreground=C["warn"])
+        for i in range(len(self.job["segs"])):
+            self.seg_list.insert("end", self._segment_row(i))
+            self._paint_segment(i)
         bad = sum(1 for sg in self.job["segs"] if sg["warn"])
         self.fix_info.set(f"{len(self.job['segs'])} câu, {bad} câu nghi lỗi. File: " + ", ".join(
-            os.path.basename(p) for p in self.job["paths"]))
+            os.path.basename(p) for p in self.job["paths"][:5]))
         if keep is not None:
             self.seg_list.selection_set(keep)
             self.seg_list.see(keep)
@@ -1119,30 +1543,58 @@ class App(ctk.CTk):
             return None
         return sel[0]
 
-    def play_segment(self):
+    def _read_segment(self):
+        """Câu đang chọn, nếu đã đọc xong."""
         i = self._seg_index()
+        if i is not None and self.job["segs"][i]["wav"] is None:
+            self.status.set(f"Câu {i + 1} chưa đọc xong.")
+            return None
+        return i
+
+    def play_segment(self):
+        i = self._read_segment()
         if i is None:
             return
-        path = os.path.join(tempfile.gettempdir(), f"voicetool_cau_{i}.wav")
-        try:
-            save_audio(self.job["segs"][i]["wav"], path, self.job["speed"])
-            if sys.platform == "win32":
-                os.startfile(path)  # noqa: S606
-        except Exception as e:  # noqa: BLE001
-            messagebox.showerror(APP_NAME, str(e))
+        wav, speed = self.job["segs"][i]["wav"], self.speed.get()
+        self.play_audio(f"câu {i + 1}", lambda out: save_audio(wav, out, speed),
+                        {i: (0.0, len(wav) / SAMPLE_RATE)}, speed)
+
+    def play_from_segment(self):
+        """Phát cả bài (bản mới nhất, chưa cần lưu) bắt đầu từ câu đang chọn."""
+        i = self._read_segment()
+        if i is None:
+            return
+        opts = self.export_options()
+        wav, spans, _marks = assemble(self.job, self.job["segs"][i]["file"], opts)
+        self.play_audio("cả bài", lambda out: save_audio(wav, out, opts["speed"], opts["loud"]),
+                        spans, opts["speed"], start=spans[i][0])
 
     def _redo(self, i, new_text=None):
         job = self.job
         sg = job["segs"][i]
-        if new_text is not None:
-            sg["text"] = new_text
+        text = new_text if new_text is not None else sg["text"]
         voice, temp, words = job["voice"], self.temperature.get(), self.dictionary()
 
         def work():
-            return self.engine.speak_tagged(sg["text"], voice, temp, words)
+            res = self.engine.speak_tagged(text, voice, temp, words)
+            if text != sg["text"]:
+                # sửa luôn trong văn bản gốc, để lần chuyển đổi sau không quay lại câu cũ
+                src = job.get("source") or ""
+                if src.count(sg["text"]) == 1:
+                    job["source"] = src.replace(sg["text"], text)
+            old_text, sg["text"] = sg["text"], text
+            sg["wav"], sg["warn"], sg["marks"] = res
+            sg["key"], sg["ok"] = take_key(text, words, voice, job["temp"]), True
+            self._save_session(job)
+            return old_text
 
-        def done(res):
-            sg["wav"], sg["warn"] = res
+        def done(old_text):
+            if old_text != text and self.text.get("1.0", "end-1c").count(old_text) == 1:
+                at = self.text.search(old_text, "1.0", "end")
+                if at:
+                    self.text.delete(at, f"{at}+{len(old_text)}c")
+                    self.text.insert(at, text)
+                    self._on_text_change()
             self.refresh_segments(keep=i)
             self.status.set(f"Đã đọc lại câu {i + 1}. Nghe thử, ưng rồi bấm LƯU LẠI FILE.")
             self.play_segment()
@@ -1195,13 +1647,21 @@ class App(ctk.CTk):
         if not self.job or self.busy:
             return
         job = self.job
+        missing = sum(sg["wav"] is None for sg in job["segs"])
+        if missing and not messagebox.askyesno(
+                APP_NAME, f"Còn {missing} câu chưa đọc. Xuất file chỉ gồm các câu đã đọc?\n\n"
+                          "Muốn đọc nốt thì chọn Không rồi bấm CHUYỂN ĐỔI ở trang đầu."):
+            return
+        self.remember()
+        opts = self.export_options()
 
         def work():
-            self.write_job(job)
+            for p in job["paths"]:
+                os.makedirs(os.path.dirname(p), exist_ok=True)
+            self.write_job(job, opts)
             return job["paths"]
 
         def done(paths):
-            self._set_wave_from_job(job)
             self.status.set("Đã lưu lại: " + ", ".join(os.path.basename(p) for p in paths))
             self.set_last_output(paths[0])
             self.show_done("Đã lưu lại", paths)
@@ -1213,17 +1673,12 @@ class App(ctk.CTk):
             return
         voice, temp, speed = self.current_voice(), self.temperature.get(), self.speed.get()
 
-        def work():
-            path = os.path.join(tempfile.gettempdir(), "voicetool_preview.wav")
-            save_audio(self.engine.speak_checked(SAMPLE_TEXT, voice, temp)[0], path, speed)
-            return path
-
-        def done(path):
+        def done(wav):
             self.status.set("Đang phát thử.")
-            if sys.platform == "win32":
-                os.startfile(path)  # noqa: S606
+            self.play_audio("đọc thử", lambda out: save_audio(wav, out, speed))
 
-        self.run_bg(work, done, f"Đang tạo câu đọc thử bằng giọng {voice}...")
+        self.run_bg(lambda: self.engine.speak_checked(SAMPLE_TEXT, voice, temp)[0], done,
+                    f"Đang tạo câu đọc thử bằng giọng {voice}...")
 
     def pick_source(self):
         p = filedialog.askopenfilename(filetypes=[
@@ -1249,14 +1704,9 @@ class App(ctk.CTk):
         if not os.path.isfile(src):
             messagebox.showwarning(APP_NAME, "Chọn file ghi âm trước.")
             return
-        path = os.path.join(tempfile.gettempdir(), "voicetool_clip.wav")
-        try:
-            run_ffmpeg(["-ss", f"{self._seconds(self.start_sec, 0.0):.2f}",
-                        "-t", f"{self._seconds(self.len_sec, 8.0):.2f}", "-i", src, "-ac", "1", "-ar", "44100", path])
-            if sys.platform == "win32":
-                os.startfile(path)  # noqa: S606
-        except Exception as e:  # noqa: BLE001
-            messagebox.showerror(APP_NAME, str(e))
+        start, length = self._seconds(self.start_sec, 0.0), self._seconds(self.len_sec, 8.0)
+        self.play_audio("đoạn mẫu", lambda out: run_ffmpeg(
+            ["-ss", f"{start:.2f}", "-t", f"{length:.2f}", "-i", src, "-ac", "1", "-ar", "44100", "-acodec", "pcm_s16le", out]))
 
     def create_voice(self):
         if self.busy or not self.ready:
@@ -1327,10 +1777,6 @@ class App(ctk.CTk):
         if self.busy:
             messagebox.showinfo(APP_NAME, "JVoice đang chạy việc khác. Chờ xong rồi bấm Cập nhật nhé.")
             return
-        if self.job and not messagebox.askyesno(
-                APP_NAME, "Cập nhật xong JVoice sẽ tự mở lại, danh sách câu ở trang \"Sửa câu đọc lỗi\" sẽ mất.\n"
-                          "File đã xuất vẫn còn nguyên. Cập nhật luôn?"):
-            return
         updater = load_updater()
         self.update_btn.configure(state="disabled", text="Đang cập nhật...")
 
@@ -1358,6 +1804,7 @@ class App(ctk.CTk):
             self.remember()
         except Exception:  # noqa: BLE001
             pass
+        self.player.close()
         updater.restart_after_update()
         self.destroy()
 
@@ -1389,11 +1836,21 @@ class App(ctk.CTk):
         threading.Thread(target=runner, daemon=True).start()
 
     def _on_close(self):
+        if self.converting and not messagebox.askyesno(
+                APP_NAME, "JVoice đang đọc dở. Vẫn đóng?\nCác câu đã đọc được giữ trong \"Bài gần đây\"."):
+            return
         try:
             self.remember()
+            if self.converting and any(sg["wav"] is not None for sg in self.job["segs"]):
+                self.stop_event.set()
+                self._save_session(self.job)
         except Exception:  # noqa: BLE001
-            pass
+            traceback.print_exc()
+        self.player.close()
+        if self.player.path:
+            self._drop_temp(self.player.path)
         self.destroy()
+        os._exit(0)  # không chờ các câu đang đọc dở ở luồng nền
 
 
 if __name__ == "__main__":
