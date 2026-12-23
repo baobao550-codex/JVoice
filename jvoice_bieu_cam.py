@@ -189,8 +189,8 @@ def _pause_seconds(name):
     return min(num, MAX_SEC) if m else 0.6
 
 
-# phần đuôi "- 2 giây", "- 2 lần", "x2" của thẻ; so trên chữ đã bỏ dấu
-_AMOUNT_RE = re.compile(r"(?:\s*[-–—:,]\s*|\s+)(?:(\d+(?:[.,]\d+)?|" + "|".join(_plain(k) for k in _NUMBERS)
+# phần đuôi "- 2 giây", "- 2 lần", "- 2 giây/ 3 lần", "x2" của thẻ; so trên chữ đã bỏ dấu
+_AMOUNT_RE = re.compile(r"(?:\s*[-–—:,/]\s*|\s+)(?:(\d+(?:[.,]\d+)?|" + "|".join(_plain(k) for k in _NUMBERS)
                         + r")\s*(giay|s|sec|seconds?|lan|times?|x)|x\s*(\d+))$")
 _NUMBERS_PLAIN = {_plain(k): v for k, v in _NUMBERS.items()}
 
@@ -248,7 +248,7 @@ def _resolve_tag(tag):
 
     found = one_with_amount(name)
     if found is None:  # thẻ ghép: [cười trừ, ngừng một nhịp]
-        pieces = [one_with_amount(n) for n in re.split(r"\s*(?:,(?!\d)|[;/+])\s*|\s+(?:rồi|và|and)\s+", name) if n]
+        pieces = [one_with_amount(n) for n in re.split(r"\s*(?:,(?!\d)|/(?!\s*\d)|[;+])\s*|\s+(?:rồi|và|and)\s+", name) if n]
         if not pieces or None in pieces:
             return None
         found = [e for p in pieces for e in p]

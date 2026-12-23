@@ -1017,7 +1017,7 @@ class App(ctk.CTk):
 
         ctk.CTkLabel(right, justify="left", text_color="#5c6479", font=self.font(11), text=(
             "Bấm \"Chèn thẻ\" để thêm cười, ho, thì thầm, giọng\nbuồn, hiệu ứng âm thanh... vào chỗ con trỏ.\n"
-            "Thêm số: [hổ gầm - 2 giây], [hổ gầm - 2 lần].\n"
+            "Thêm số: [hổ gầm - 2 giây/ 3 lần].\n"
             "Đọc lỗi/lặp chữ thì giảm Biểu cảm."
         )).pack(anchor="w", padx=4, pady=10)
 

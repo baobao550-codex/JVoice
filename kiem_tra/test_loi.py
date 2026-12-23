@@ -134,6 +134,8 @@ class Effects(unittest.TestCase):
             for t, want in {"hổ gầm - 2 giây": tiger(2), "hổ gầm - 2 lần": tiger(times=2), " hổ gầm-1,5 giây": tiger(1.5),
                             "hổ gầm – hai lần": tiger(times=2), "ho gam - 2 giay": tiger(2), "hổ gầm 3s": tiger(3),
                             "hổ gầm x3": tiger(times=3), "hổ gầm - 2 giây - 3 lần": tiger(2, 3), "hổ gầm - 3 lần - 2 giây": tiger(2, 3),
+                            "hổ gầm - 2 giây/ 3 lần": tiger(2, 3), "hổ gầm - 3 lần/2 giây": tiger(2, 3), "ho gam - 2 giay / 3 lan": tiger(2, 3),
+                            "hổ gầm - 2 giây/3 lần, mưa": tiger(2, 3) + [bc.Sfx("am_thanh/mua")], "hổ gầm/mưa": tiger() + [bc.Sfx("am_thanh/mua")],
                             "hổ gầm - 999 giây": tiger(60), "khoảng lặng - 5 giây": [5.0], "khoảng lặng 5 giây": [5.0],
                             "khoảng lặng - mười giây": [10], "khoang lang - 5 giay": [5.0], "im lặng: 1,5 giây": [1.5],
                             "hổ gầm - 1,5 giây, mưa - 3 giây": tiger(1.5) + [bc.Sfx("am_thanh/mua", 3)],

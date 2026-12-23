@@ -51,7 +51,7 @@ Chỉnh độ dài và số lần (dùng được cho cả âm thu sẵn như `[
 | `[hổ gầm]` | nguyên bản |
 | `[hổ gầm - 2 giây]` | đúng 2 giây: dài quá thì cắt, ngắn quá thì lặp cho đủ |
 | `[hổ gầm - 2 lần]` | phát 2 lần, cách nhau 0,2 giây |
-| `[hổ gầm - 2 giây - 3 lần]` | 3 lần, mỗi lần 2 giây |
+| `[hổ gầm - 2 giây/ 3 lần]` | 3 lần, mỗi lần 2 giây |
 | `[khoảng lặng - 5 giây]` | im lặng 5 giây |
 
 Tối đa 60 giây và 20 lần mỗi thẻ. Âm nằm trong `am_thanh/` (CC0, xem `am_thanh/NGUON.md`); thêm âm mới bằng file `.ogg` đơn kênh 48 kHz và một dòng trong `am_thanh/danh_sach.json` (`noi: true` nếu là tiếng kéo dài, để nối liền khi cần dài hơn bản gốc).
